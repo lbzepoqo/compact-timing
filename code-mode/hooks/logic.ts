@@ -564,10 +564,10 @@ export const userRequest = (prompt: string): string | null => {
  */
 // T3 Code's own wording, to a task id or link, so a request the user types that starts the same way stays a request:
 // a delegated task's result, end or question; a watched pull request's update, merge or close; a background task's
-// end. After a restart it sends the last two on their own, or the note before the second, with any attachments the
+// end; the user's answer to a request to link a machine. After a restart it sends the last two on their own, or the note before the second, with any attachments the
 // cut-short turn missed; they continue the request before them.
 const hostNotice =
-  /^(?:Delegated tasks? node:delegated-task:\S|(?:Update on pull request|Pull request) #\d+ \(https:\/\/\S+\)(?:, which | was merged into | was closed without merging)|Background task completed\.$|Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$|\n\n\[Attached | Your last turn was cut short, ))/
+  /^(?:Delegated tasks? node:delegated-task:\S|(?:Update on pull request|Pull request) #\d+ \(https:\/\/\S+\)(?:, which | was merged into | was closed without merging)|Background task completed\.$|The user (?:linked .+ with \S+ access\. Pass environmentId \S+ to act there\.$|declined to link .+\.$)|Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$|\n\n\[Attached | Your last turn was cut short, ))/
 /**
  * What T3 Code puts before a message as context, then a `User message:` line and the message: a context handoff (one
  * heading per record, or one short heading for all), a side chat's framing, and its notes on background work a restart

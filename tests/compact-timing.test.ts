@@ -197,6 +197,8 @@ const hostNotices = [
   'Pull request #541 (https://github.com/example/repo/pull/541) was merged into main by someone as 5ac3947, so T3 Code stopped watching it.',
   'Pull request #541 (https://github.com/example/repo/pull/541) was closed without merging, so T3 Code stopped watching it. If it is reopened, call watch_pull_request to watch it again.',
   'Background task completed.',
+  'The user linked "vps" with full-access access. Pass environmentId env-2 to act there.',
+  'The user declined to link "vps".',
   'Continue where you left off.\n\n[Attached image "shot.png" is saved at: /home/user/.t3/attachments/shot.png]',
 ]
 
@@ -205,6 +207,7 @@ test("T3 Code's current notices leave the source as it was, and a message typed 
   // The same words typed in Claude Code itself, not sent by the host.
   for (const typed of ['Continue where you left off.', hostNotices[0] ?? '', fromAgentThread]) expect(requestSource(typed, false)).toBe('user')
   expect(requestSource('Background task completed. What next?')).toBe('user')
+  expect(requestSource('The user declined to link the VPS. Why?\nCheck the logs.')).toBe('user')
 })
 
 test("an agent's line counts only at the start or after T3 Code's context", () => {
