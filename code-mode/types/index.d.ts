@@ -1,5 +1,7 @@
 declare module 'claude-code' {
   interface PluginState {
+    // `mark`, `noted`, `nudged` and `resumes` are kept with the conversation (`lasts: "transcript"`); the others last
+    // for the session.
     'compact-timing-code-mode': {
       mark: { state: 'busy' | 'boundary'; focus: string; resume?: boolean; userSteps?: string } | null
       noted: boolean

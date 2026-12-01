@@ -23,6 +23,7 @@ import {
   reflogArguments,
   reflogTimeout,
   report,
+  restoredValue,
   runGit,
   scriptCommitLogged,
   settleCompaction,
@@ -42,6 +43,10 @@ import type { Holds, Limits, Mark, MarkCall, OwnCompact, PendingCommand, Same, T
 // No pointer mode: in Code Mode those rows hold no output, which its work digest needs.
 
 const plugin = 'compact-timing-code-mode'
+// `mark`, `noted`, `nudged` and `resumes` are kept with the conversation (`lasts: "transcript"`): a resume or a fork
+// brings them back, a rewind puts back what stood at that point, and a `/clear` starts them over. Every write of one goes
+// through `turnCells`, as a single write without `lasts` would stop the value coming back. The others last a turn or a
+// compaction.
 const mark = atom({ plugin: 'compact-timing-code-mode', key: 'mark' } as const, null as Mark | null)
 const noted = atom({ plugin: 'compact-timing-code-mode', key: 'noted' } as const, false)
 const nudged = atom({ plugin: 'compact-timing-code-mode', key: 'nudged' } as const, false)
@@ -95,10 +100,10 @@ const withText = (content: unknown, text: string): Block[] => [
 /** This plugin's values for the hooks it shares with compact-timing. */
 function turnCells($: StateDollar): TurnCells {
   return {
-    mark: { read: () => read($, mark), update: change => update($, mark, change) },
-    noted: { read: () => read($, noted), update: change => update($, noted, change) },
-    nudged: { read: () => read($, nudged), update: change => update($, nudged, change) },
-    resumes: { read: () => read($, resumes), update: change => update($, resumes, change) },
+    mark: { read: () => read($, mark), update: change => update($, mark, change, { lasts: 'transcript' }) },
+    noted: { read: () => read($, noted), update: change => update($, noted, change, { lasts: 'transcript' }) },
+    nudged: { read: () => read($, nudged), update: change => update($, nudged, change, { lasts: 'transcript' }) },
+    resumes: { read: () => read($, resumes), update: change => update($, resumes, change, { lasts: 'transcript' }) },
     ownCompact: { read: () => read($, ownCompact), update: change => update($, ownCompact, change) },
   }
 }
@@ -196,7 +201,7 @@ export const register: Register = (on, options) => {
       if (tokens !== undefined && shouldNudge(current, tokens, isNudged, limits)) {
         // Decided inside the write: rows of parallel calls arrive at the same time, and only one may send the nudge.
         let isFirst = false
-        const isStored = await update($, nudged, previous => {
+        const isStored = await turnCells($).nudged.update(previous => {
           isFirst = !previous
           return true
         }).then(() => true, () => false)
@@ -244,7 +249,7 @@ export const register: Register = (on, options) => {
     const parsed = parseMarkArgs(e.text)
     if (!parsed) return { text: 'The mark was not set: the first line of the arguments must be `boundary` or `busy`.' }
     const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
-    const isStored = await update($, mark, () => armedMark(parsed, tokens, limits)).then(() => true, () => false)
+    const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, limits)).then(() => true, () => false)
     if (!isStored) return { text: 'The mark was not set: the plugin could not store it.' }
     return { text: markResult(parsed, tokens, limits) }
   })
@@ -270,6 +275,15 @@ export const register: Register = (on, options) => {
     await markOwnCompact(e, turnCells($).ownCompact, plugin)
     return next(e)
   })
+
+  // A value kept with the conversation comes back as a write the engine makes; it is checked before the hooks use it.
+  // Claude Code clears live state itself on `/clear` after `session.end` flushes the ending transcript, so `session.end`
+  // must not overwrite kept values (which would erase the old conversation's mark if it is later resumed).
+  on('state.set', { plugin: 'compact-timing-code-mode' }, ($, e, next) =>
+    next(next.origin.plugin === 'engine' ? ({ ...e, value: restoredValue(e.key, e.value) } as typeof e) : e),
+  ).catch((_$, e, next) =>
+    next.called ? next(e) : next.origin.plugin === 'engine' ? { deny: 'compact-timing-code-mode: could not check restored state' } : next(e),
+  )
 
   on('session.compact', async ($, e, next) => {
     const cells = turnCells($)

@@ -517,3 +517,82 @@ test('the size nudge comes once, on the first result at softTokens', async ($, o
   await callRow($, [{ id: 'toolu_4', name: 'Read', input: { file_path: '/repo/b.ts' } }])
   expect(await resultRow($, 'toolu_4', 'text', 'Read')).not.toContain('the plugin can compact only between turns')
 })
+
+/**
+ * Stands for the engine's store of the plugin's values: `live` is what the session holds, `kept` the last write of each
+ * value made with `lasts: "transcript"`, which a resume or a fork in a new process brings back (`restart`).
+ */
+type KeptStore = { live: Map<string, unknown>; kept: Map<string, unknown>; writes: { key: string; isKept: boolean }[]; restart: () => void; clear: () => void }
+const keptStore = (on: On): KeptStore => {
+  let version = 0
+  const store: KeptStore = {
+    live: new Map(),
+    kept: new Map(),
+    writes: [],
+    restart: () => {
+      store.live = new Map(store.kept)
+    },
+    clear: () => {
+      store.live = new Map()
+      store.kept = new Map()
+    },
+  }
+  on('state.get', (_, e) => ({ value: { value: store.live.get(e.key), version } }) as never)
+  on('state.set', (_, e) => {
+    const isKept = (e as { lasts?: string }).lasts === 'transcript'
+    store.writes.push({ key: e.key, isKept })
+    store.live.set(e.key, e.value)
+    if (isKept) store.kept.set(e.key, e.value)
+    else store.kept.delete(e.key)
+    return { value: { isSet: true, version: ++version } } as never
+  })
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  return store
+}
+const keysWritten = (store: KeptStore, isKept: boolean) => [...new Set(store.writes.filter(write => write.isKept === isKept).map(write => write.key))].sort()
+
+test('kept with the conversation: the mark and the reminder flags are written with lasts, the rest without', async ($, on) => {
+  const store = keptStore(on)
+  world(on, $, 310_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: 'Fix the parser', wait: false, origin: { kind: 'sdk' } } as never)
+  await callRow($, [{ id: 'c1', name: 'Bash', input: { command: 'git commit -m x' } }])
+  await resultRow($, 'c1', '[main 5815a99] x\n 1 file changed')
+  await callRow($, [{ id: 's1', name: 'REPL', input: { code: 'await Bash({ command: "git commit -qm y" })' } }])
+  await callSkill($, 'boundary resume\nNext: step 3.')
+  await endTurn($)
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect(keysWritten(store, true)).toEqual(['mark', 'noted', 'nudged', 'resumes'])
+  expect(keysWritten(store, false)).toEqual(['commands', 'markCalls', 'ownCompact', 'script'])
+})
+
+test('kept with the conversation: a busy mark comes back on a resume, and a /clear preserves the old transcript', async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $, 400_000)
+  if (!(await isCodeModeLoaded($))) return
+  await callSkill($, 'busy\nReading the failing test output.')
+  await endTurn($)
+  store.restart()
+  await endTurn($)
+  expect(seen.compacts).toEqual([])
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  // `session.end` must not overwrite the old transcript's kept mark; the engine clears live state and starts a new transcript.
+  const oldTranscript = new Map(store.kept)
+  expect(oldTranscript.get('mark')).toEqual({ state: 'busy', focus: 'Reading the failing test output.', resume: false })
+  store.clear()
+  await endTurn($)
+  expect(seen.compacts).toHaveLength(1)
+  // Resuming the pre-clear conversation still brings back its busy mark from the old transcript.
+  store.kept = oldTranscript
+  store.restart()
+  await endTurn($)
+  expect(seen.compacts).toHaveLength(1)
+})
+
+test("the row that carries the kept values passes the append hook unchanged", async ($, on) => {
+  world(on, $, 310_000)
+  if (!(await isCodeModeLoaded($))) return
+  const message = { type: 'attachment', name: 'state:kept', content: [] }
+  const stored = (await $.session.append({ door: 'note', origin: { kind: 'engine' }, uuid: 'kept-1', message } as never)) as { message?: unknown }
+  expect(stored.message).toEqual(message)
+})

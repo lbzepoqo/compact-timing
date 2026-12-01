@@ -48,20 +48,53 @@ export type SessionRecord = {
 }
 export const emptyRecord: SessionRecord = { requests: [], omittedRequests: 0, files: [], omittedFiles: 0 }
 export const maxCommitCalls = 200
+// Claude Code caps each `lasts: "transcript"` state value at 100,000 serialized characters.
+export const maxKeptChars = 95_000
 // The reflog read runs after the call, before its result goes back to the model.
 export const reflogTimeout = 3000
+
+const clipToJsonBudget = (text: string, budget: number): string => {
+  if (budget <= 0) return ''
+  let limit = Math.min(text.length, budget)
+  while (limit > 0 && JSON.stringify(text.slice(0, limit)).length > budget) limit = Math.floor(limit * 0.8)
+  if (
+    limit > 0 &&
+    limit < text.length &&
+    text.charCodeAt(limit - 1) >= 0xd800 &&
+    text.charCodeAt(limit - 1) <= 0xdbff &&
+    text.charCodeAt(limit) >= 0xdc00 &&
+    text.charCodeAt(limit) <= 0xdfff
+  ) {
+    limit -= 1
+  }
+  return text.slice(0, limit)
+}
+
+/** Ensures a mark stays within Claude Code's per-value `lasts: "transcript"` character cap. */
+const fitMark = (mark: Mark): Mark => {
+  if (JSON.stringify(mark).length <= maxKeptChars) return mark
+  const fitted: Mark = { ...mark }
+  if (fitted.userSteps !== undefined) {
+    const stepBudget = Math.floor(maxKeptChars * 0.35)
+    if (JSON.stringify(fitted.userSteps).length > stepBudget) fitted.userSteps = clipToJsonBudget(fitted.userSteps, stepBudget)
+  }
+  const overhead = JSON.stringify({ ...fitted, focus: '' }).length
+  const focusBudget = Math.max(0, maxKeptChars - overhead)
+  if (JSON.stringify(fitted.focus).length > focusBudget) fitted.focus = clipToJsonBudget(fitted.focus, focusBudget)
+  return fitted
+}
 
 /** The tool input as the model sends it, or null when the state is not one of the two. */
 export const parseMark = (input: { state?: unknown; focus?: unknown; resume?: unknown; userSteps?: unknown }): Mark | null => {
   const state = typeof input.state === 'string' ? input.state.trim().toLowerCase() : ''
   if (state !== 'busy' && state !== 'boundary') return null
   const userSteps = state === 'boundary' && typeof input.userSteps === 'string' ? input.userSteps.trim() : ''
-  return {
+  return fitMark({
     state,
     focus: typeof input.focus === 'string' ? input.focus.trim() : '',
     resume: state === 'boundary' && input.resume === true,
     ...(userSteps ? { userSteps } : {}),
-  }
+  })
 }
 
 export type Limits = { boundaryTokens: number; softTokens: number }
@@ -528,26 +561,61 @@ export const splitPrompt = (prompt: string): { request: string | null; host: str
   return { request: typed.request, host: typed.host ?? userRequest(text.slice(0, at)) }
 }
 
+const addCount = (base: number, extra: number): number =>
+  extra <= 0 ? base : base >= Number.MAX_SAFE_INTEGER - extra ? Number.MAX_SAFE_INTEGER : base + extra
+
+/** Keeps a session record within Claude Code's per-value `lasts: "transcript"` character cap, counting omitted items. */
+const fitRecord = (record: SessionRecord): SessionRecord => {
+  if (JSON.stringify(record).length <= maxKeptChars) return record
+  const files = [...record.files]
+  let omittedFiles = record.omittedFiles
+  const requests = [...record.requests]
+  let omittedRequests = record.omittedRequests
+  let hostMessage = record.hostMessage
+  const build = (): SessionRecord => ({
+    requests,
+    omittedRequests,
+    files,
+    omittedFiles,
+    ...(hostMessage !== undefined ? { hostMessage, hostMessages: Math.max(1, record.hostMessages ?? 1) } : {}),
+  })
+  while (files.length > 0 && JSON.stringify(build()).length > maxKeptChars) {
+    files.pop()
+    omittedFiles = addCount(omittedFiles, 1)
+  }
+  while (requests.length > 0 && JSON.stringify(build()).length > maxKeptChars) {
+    if (requests.length > firstRequests) requests.splice(firstRequests, 1)
+    else requests.pop()
+    omittedRequests = addCount(omittedRequests, 1)
+  }
+  if (hostMessage !== undefined && JSON.stringify(build()).length > maxKeptChars) {
+    const overhead = JSON.stringify({ ...build(), hostMessage: '' }).length
+    hostMessage = clipToJsonBudget(hostMessage, Math.max(0, maxKeptChars - overhead))
+  }
+  return build()
+}
+
 /** Keeps the newest message the host sent and counts them all. */
-export const addHostMessage = (record: SessionRecord, message: string): SessionRecord => ({
-  ...record,
-  hostMessage: message,
-  hostMessages: (record.hostMessages ?? 0) + 1,
-})
+export const addHostMessage = (record: SessionRecord, message: string): SessionRecord =>
+  fitRecord({
+    ...record,
+    hostMessage: message,
+    hostMessages: addCount(record.hostMessages ?? 0, 1),
+  })
 
 /** Adds a request: the first few and the newest few are kept, the ones between only counted. */
 export const addRequest = (record: SessionRecord, request: string): SessionRecord => {
   const requests = [...record.requests, request]
-  if (requests.length <= firstRequests + lastRequests) return { ...record, requests }
+  if (requests.length <= firstRequests + lastRequests) return fitRecord({ ...record, requests })
   requests.splice(firstRequests, 1)
-  return { ...record, requests, omittedRequests: record.omittedRequests + 1 }
+  return fitRecord({ ...record, requests, omittedRequests: addCount(record.omittedRequests, 1) })
 }
 
-/** Adds a written file once; past the limit, further writes to other files are only counted. */
+/** Adds a written file once; past the limit or serialized size budget, further writes to other files are only counted. */
 export const addFile = (record: SessionRecord, path: string): SessionRecord => {
   if (record.files.includes(path)) return record
-  if (record.files.length >= maxFiles) return { ...record, omittedFiles: record.omittedFiles + 1 }
-  return { ...record, files: [...record.files, path] }
+  if (record.files.length >= maxFiles) return fitRecord({ ...record, omittedFiles: addCount(record.omittedFiles, 1) })
+  return fitRecord({ ...record, files: [...record.files, path] })
 }
 
 /** The path a file-writing tool call wrote, or null for any other tool. */
@@ -555,6 +623,68 @@ export const writtenPath = (tool: string, input: Record<string, unknown>): strin
   const field = fileWritingTools[tool]
   const path = field === undefined ? undefined : input[field]
   return typeof path === 'string' && path.trim() !== '' ? path.trim() : null
+}
+
+const stringsOf = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+const countOf = (value: unknown): number => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0)
+
+/** Keeps the newest commit call ids within both the entry limit and Claude Code's per-value `lasts: "transcript"` cap. */
+export const fitCommitCalls = (value: unknown): string[] => {
+  const calls = stringsOf(value).slice(-maxCommitCalls)
+  if (JSON.stringify(calls).length <= maxKeptChars) return calls
+  const fitted = [...calls]
+  while (fitted.length > 0 && JSON.stringify(fitted).length > maxKeptChars) fitted.shift()
+  return fitted
+}
+
+/** A mark that came back with the conversation: only a `busy` one, as a `boundary` mark counts only in its own turn. */
+const restoredMark = (value: unknown): Mark | null => {
+  if (typeof value !== 'object' || value === null) return null
+  const { state, focus } = value as Record<string, unknown>
+  return state === 'busy' && typeof focus === 'string' ? fitMark({ state, focus, resume: false }) : null
+}
+
+/** A record that came back with the conversation, in the shape and within the limits `addRequest` and `addFile` keep. */
+const restoredRecord = (value: unknown): SessionRecord => {
+  if (typeof value !== 'object' || value === null) return emptyRecord
+  const record = value as Record<string, unknown>
+  const requests = stringsOf(record.requests)
+    .map(userRequest)
+    .filter((item): item is string => item !== null)
+  const cut = Math.max(0, requests.length - firstRequests - lastRequests)
+  const files = [...new Set(stringsOf(record.files).map(item => item.trim()).filter(Boolean))]
+  const hostMessage = typeof record.hostMessage === 'string' ? userRequest(record.hostMessage) : null
+  return fitRecord({
+    requests: [...requests.slice(0, firstRequests), ...requests.slice(firstRequests + cut)],
+    omittedRequests: addCount(countOf(record.omittedRequests), cut),
+    files: files.slice(0, maxFiles),
+    omittedFiles: addCount(countOf(record.omittedFiles), Math.max(0, files.length - maxFiles)),
+    ...(hostMessage !== null ? { hostMessage, hostMessages: Math.max(1, countOf(record.hostMessages)) } : {}),
+  })
+}
+
+/**
+ * A value the engine brings back with the conversation (a resume, a fork, a rewind), checked before the plugin uses it:
+ * anyone who can edit the transcript file can change it, and an older version of the plugin may have kept another
+ * shape. A `boundary` mark is dropped: it counts only in the turn that set it, and one comes back only when that turn
+ * never ended, as when the process was killed. Keys the plugin does not keep with the conversation pass unchanged.
+ */
+export const restoredValue = (key: string, value: unknown): unknown => {
+  switch (key) {
+    case 'mark':
+      return restoredMark(value)
+    case 'noted':
+    case 'nudged':
+      return value === true
+    case 'resumes':
+      return countOf(value)
+    case 'sessionRecord':
+      return restoredRecord(value)
+    case 'commitCalls':
+      return fitCommitCalls(value)
+    default:
+      return value
+  }
 }
 
 const listItem = (text: string) => `- ${text.replace(/\n/g, '\n  ')}`
@@ -577,7 +707,10 @@ export const requestsText = (record: SessionRecord): string => {
 
 /** The files part of the pointer, in the order first written. */
 export const filesText = (record: SessionRecord): string => {
-  if (record.files.length === 0) return 'None recorded.'
+  if (record.files.length === 0) {
+    if (record.omittedFiles === 0) return 'None recorded.'
+    return `${record.omittedFiles} ${record.omittedFiles === 1 ? 'write' : 'writes'} to files not listed; search the transcript for them`
+  }
   const more = record.omittedFiles > 0 ? [`... and ${record.omittedFiles} more writes to files not listed`] : []
   return [...record.files, ...more].join('\n')
 }
@@ -1185,7 +1318,9 @@ export type Cell<T> = { read: () => Promise<T>; update: (change: (value: T) => T
 
 /**
  * The values the shared hooks keep, each plugin's under its own name. Each plugin builds these from its own atoms: the
- * validator takes a `read` or `update` only of an atom it can see in the file that makes the call.
+ * validator takes a `read` or `update` only of an atom it can see in the file that makes the call. `mark`, `noted`,
+ * `nudged` and `resumes` are kept with the conversation (`lasts: "transcript"`, which must be spelled at the call, so in
+ * each plugin's file); `ownCompact` lasts only while one compaction runs.
  */
 export type TurnCells = {
   mark: Cell<Mark | null>
@@ -1297,7 +1432,8 @@ export async function promptWithNote(
   onUserRequest?: () => Promise<void>,
 ): Promise<Awaited<ReturnType<Hook<'prompt.submit'>>>> {
   const isUserRequest = isUserPrompt(event)
-  if (isUserRequest) await cells.resumes.update(() => 0).catch(() => undefined)
+  // Read first: the count is kept with the conversation, and most requests find it at 0 already.
+  if (isUserRequest && (await cells.resumes.read().catch(() => 1)) !== 0) await cells.resumes.update(() => 0).catch(() => undefined)
   if (isUserRequest && onUserRequest) await onUserRequest().catch(() => undefined)
   if (!isContextNoteOn || !isUserRequest) return next(event)
   const [previous, tokens] = await Promise.all([

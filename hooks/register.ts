@@ -11,6 +11,7 @@ import {
   contextNote,
   emptyRecord,
   filesText,
+  fitCommitCalls,
   handoffText,
   hasCommittedLine,
   isCommitCall,
@@ -24,13 +25,13 @@ import {
   markOwnCompact,
   markResult,
   markSchema,
-  maxCommitCalls,
   parseMark,
   pointerAdvice,
   pointerText,
   promptWithNote,
   report,
   requestsText,
+  restoredValue,
   ruleText,
   runGit,
   settleCompaction,
@@ -51,7 +52,11 @@ import type { Holds, Limits, Mark, OwnCompact, PointerOutcome, PointerParts, Poi
 export * from '../code-mode/hooks/logic'
 
 // The last mark the model set in this session. Values are held per session, so sessions do not see
-// each other's marks.
+// each other's marks. `mark`, `noted`, `nudged`, `resumes`, `sessionRecord` and `commitCalls` are kept with the
+// conversation (`lasts: "transcript"`): a resume or a fork brings them back, a rewind puts back what stood at that point,
+// and a `/clear` starts them over. Every write of one goes through `turnCells`, `keepRecord` or `keepCommitCalls`, as a
+// single write without `lasts` would stop the value coming back. The others last only while one compaction runs, or
+// (the transcript path) are read again from each new transcript.
 const mark = atom({ plugin: 'compact-timing', key: 'mark' } as const, null as Mark | null)
 // Whether this period already had the context note; cleared once the context falls below boundaryTokens.
 const noted = atom({ plugin: 'compact-timing', key: 'noted' } as const, false)
@@ -84,13 +89,18 @@ export type StoredShapesMatch = Holds<
 /** This plugin's values for the hooks it shares with compact-timing-code-mode. */
 function turnCells($: StateDollar): TurnCells {
   return {
-    mark: { read: () => read($, mark), update: change => update($, mark, change) },
-    noted: { read: () => read($, noted), update: change => update($, noted, change) },
-    nudged: { read: () => read($, nudged), update: change => update($, nudged, change) },
-    resumes: { read: () => read($, resumes), update: change => update($, resumes, change) },
+    mark: { read: () => read($, mark), update: change => update($, mark, change, { lasts: 'transcript' }) },
+    noted: { read: () => read($, noted), update: change => update($, noted, change, { lasts: 'transcript' }) },
+    nudged: { read: () => read($, nudged), update: change => update($, nudged, change, { lasts: 'transcript' }) },
+    resumes: { read: () => read($, resumes), update: change => update($, resumes, change, { lasts: 'transcript' }) },
     ownCompact: { read: () => read($, ownCompact), update: change => update($, ownCompact, change) },
   }
 }
+
+/** Pointer mode's record of the session, kept with the conversation. */
+const keepRecord = ($: StateDollar, change: (value: SessionRecord) => SessionRecord) => update($, sessionRecord, change, { lasts: 'transcript' })
+/** Pointer mode's commit calls, kept with the conversation. */
+const keepCommitCalls = ($: StateDollar, change: (value: string[]) => string[]) => update($, commitCalls, change, { lasts: 'transcript' })
 
 // Pointer mode at a boundary: the compaction hook answers with these parts in place of the summarizer. Without them
 // (no mode, no mark, no focus, no transcript path, a failure here) the same `/compact` makes a summary.
@@ -183,15 +193,16 @@ export const register: Register = (on, options) => {
         await update($, transcriptPath, () => e.transcript_path).catch(() => undefined)
       return next(e)
     })
-    // A `/clear` ends the conversation and no `session.start` follows, so the record of the old one is dropped here.
-    on('session.end', async ($, e, next) => {
-      if (e.reason === 'clear') {
-        await update($, sessionRecord, () => emptyRecord).catch(() => undefined)
-        await update($, commitCalls, () => []).catch(() => undefined)
-      }
-      return next(e)
-    })
   }
+
+  // A value kept with the conversation comes back as a write the engine makes; it is checked before the hooks use it.
+  // Claude Code clears live state itself on `/clear` after `session.end` flushes the ending transcript, so `session.end`
+  // must not overwrite kept values (which would erase the old conversation's mark and record if it is later resumed).
+  on('state.set', { plugin: 'compact-timing' }, ($, e, next) =>
+    next(next.origin.plugin === 'engine' ? ({ ...e, value: restoredValue(e.key, e.value) } as typeof e) : e),
+  ).catch((_$, e, next) =>
+    next.called ? next(e) : next.origin.plugin === 'engine' ? { deny: 'compact-timing: could not check restored state' } : next(e),
+  )
 
   on('tool.call', async ($, e, next) => {
     if (e.tool === markTool) {
@@ -202,7 +213,8 @@ export const register: Register = (on, options) => {
       const isPointerMark = isPointerMode && parsed.state === 'boundary'
       const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
       const stored = armedMark(parsed, tokens, limits)
-      await update($, mark, () => stored)
+      const isStored = await turnCells($).mark.update(() => stored).then(() => true, () => false)
+      if (!isStored) return { result: 'The mark was not set: the plugin could not store it.' }
       // Only when this mark can compact: below boundaryTokens, or at an unknown size, no pointer is made and the
       // advice would be noise. The mark is stored by now, so a failure here must not fail the call.
       let advice: string[] = []
@@ -231,10 +243,10 @@ export const register: Register = (on, options) => {
       input.run_in_background !== true &&
       (hasCommittedLine(result.text) || (await isCommitFound($, String(input.command), startedAt)))
     if (isCommitMade)
-      await update($, commitCalls, previous => [...(Array.isArray(previous) ? previous : []), e.tool_use_id].slice(-maxCommitCalls)).catch(() => undefined)
+      await keepCommitCalls($, previous => fitCommitCalls([...(Array.isArray(previous) ? previous : []), e.tool_use_id])).catch(() => undefined)
     if (isPointerMode) {
       const written = writtenPath(e.tool, input)
-      if (written !== null) await update($, sessionRecord, previous => addFile(previous, written)).catch(() => undefined)
+      if (written !== null) await keepRecord($, previous => addFile(previous, written)).catch(() => undefined)
     }
     const isNudged = await read($, nudged).catch(() => true)
     if (!isCommitCommand && isNudged) return result
@@ -253,7 +265,7 @@ export const register: Register = (on, options) => {
     if (tokens !== undefined && shouldNudge(current, tokens, isNudged, limits)) {
       // Decided inside the write: tool hooks of parallel calls run at the same time, and only one may send the nudge.
       let isFirst = false
-      const isStored = await update($, nudged, previous => {
+      const isStored = await turnCells($).nudged.update(previous => {
         isFirst = !previous
         return true
       }).then(() => true, () => false)
@@ -275,7 +287,7 @@ export const register: Register = (on, options) => {
       if (!isPointerMode) return
       const { request, host } = splitPrompt(e.text)
       if (request === null && host === null) return
-      await update($, sessionRecord, previous => {
+      await keepRecord($, previous => {
         const withHost = host === null ? previous : addHostMessage(previous, host)
         return request === null ? withHost : addRequest(withHost, request)
       })

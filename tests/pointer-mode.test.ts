@@ -13,6 +13,7 @@ import {
   compactInstructions,
   emptyRecord,
   filesText,
+  fitCommitCalls,
   handoffText,
   isCommitCall,
   isCommitLogged,
@@ -21,6 +22,7 @@ import {
   lastFailedShell,
   lastReply,
   markSchema,
+  maxKeptChars,
   mayNamePath,
   namedWorktrees,
   openUserSteps,
@@ -29,6 +31,7 @@ import {
   pointerText,
   reflogArguments,
   requestsText,
+  restoredValue,
   resumePrompt,
   splitPrompt,
   ruleText,
@@ -1029,13 +1032,18 @@ test('pointer mode: a quiet commit in another worktree the command names counts,
   expect(pointer).toContain('You: Fixing the lexer.')
 })
 
-test('pointer mode: a /clear empties the record of commits', { options: pointerOnly }, async ($, on) => {
+test('pointer mode: a /clear empties the record of commits without erasing the old transcript', { options: pointerOnly }, async ($, on) => {
   const before = 'git commit -qm before'
   const after = 'git commit -qm after'
+  const store = keptStore(on)
   const session = reflogWorld(on, $, { commits: { [before]: ['commit: before'], [after]: ['commit: after'] } })
   await start($)
   await session.run(before)
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  // The old transcript still holds its commit call if resumed; the engine clears live state and starts a new transcript.
+  expect(store.kept.get('commitCalls')).toHaveLength(1)
+  store.clear()
+  await $.classic.SessionStart({ source: 'clear', transcript_path: '/home/user/.claude/projects/repo/new.jsonl' })
   await session.run(after)
   // The commit after the /clear counts; the one before it no longer does, so the digest starts after the first.
   const pointer = await session.compact(
@@ -1236,12 +1244,15 @@ test("pointer mode: the host's messages do not push the user's newest requests o
   expect(pointer).not.toContain('Delegated task')
 })
 
-test('pointer mode: a /clear starts the record over', { options: pointerOnly }, async ($, on) => {
+test('pointer mode: a /clear starts the record over while keeping the old transcript intact', { options: pointerOnly }, async ($, on) => {
+  const store = keptStore(on)
   const seen = world(on, $)
   await start($)
   await prompt($, 'Old task')
   await $.tool.call({ tool: 'Write', file_path: '/repo/old.ts' } as never)
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect(store.kept.get('sessionRecord')).toEqual({ ...emptyRecord, requests: ['Old task'], files: ['/repo/old.ts'] })
+  store.clear()
   await $.classic.UserPromptSubmit({ prompt: 'New task', transcript_path: '/home/user/.claude/projects/repo/new.jsonl' } as never)
   await prompt($, 'New task')
   await setMark($, { state: 'boundary', focus: 'Next: deploy.' })
@@ -1442,4 +1453,257 @@ test('adaptive pointer mode: the handoff goes right after the summary, before th
   await endTurn($)
   expect(seen.added[0]?.startsWith('compact-timing: an automatic message')).toBe(true)
   expect(seen.added[0]?.endsWith('a kept file')).toBe(true)
+})
+
+/**
+ * Stands for the engine's store of the plugin's values. `live` is what the session holds; `kept` is what the transcript
+ * holds: the last write of each value made with `lasts: "transcript"`, as a write without it stops the value coming
+ * back. `restart` is a resume or a fork in a new process, where only the kept values come back; `rewind` puts back the
+ * kept values as they stood at an earlier point.
+ */
+type KeptStore = {
+  live: Map<string, unknown>
+  kept: Map<string, unknown>
+  writes: { key: string; isKept: boolean }[]
+  restart: () => void
+  clear: () => void
+  rewind: (to: ReadonlyMap<string, unknown>) => void
+}
+const keptStore = (on: On): KeptStore => {
+  let version = 0
+  const store: KeptStore = {
+    live: new Map(),
+    kept: new Map(),
+    writes: [],
+    restart: () => {
+      store.live = new Map(store.kept)
+    },
+    clear: () => {
+      store.live = new Map()
+      store.kept = new Map()
+    },
+    rewind: to => {
+      for (const key of store.kept.keys()) store.live.delete(key)
+      for (const [key, value] of to) store.live.set(key, value)
+      store.kept = new Map(to)
+    },
+  }
+  on('state.get', (_, e) => ({ value: { value: store.live.get(e.key), version } }) as never)
+  on('state.set', (_, e) => {
+    const isKept = (e as { lasts?: string }).lasts === 'transcript'
+    store.writes.push({ key: e.key, isKept })
+    store.live.set(e.key, e.value)
+    if (isKept) store.kept.set(e.key, e.value)
+    else store.kept.delete(e.key)
+    return { value: { isSet: true, version: ++version } } as never
+  })
+  return store
+}
+const keysWritten = (store: KeptStore, isKept: boolean) => [...new Set(store.writes.filter(write => write.isKept === isKept).map(write => write.key))].sort()
+
+test('kept with the conversation: every write of a kept value says so, and no write of another does', { options: pointerOnly }, async ($, on) => {
+  const store = keptStore(on)
+  world(on, $, 250_000, { toolCall: input => ({ result: 'ok', text: input.command === 'git commit -m x' ? '[main 5815a99] x\n 1 file changed' : undefined }) })
+  await start($)
+  await prompt($, 'Fix the parser')
+  await $.tool.call({ tool: 'Write', file_path: '/repo/src/parse.ts' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'git commit -m x', tool_use_id: 'c1' } as never)
+  await setMark($, { state: 'boundary', focus: 'Next: deploy.', resume: true })
+  await endTurn($)
+  await prompt($, 'Next task')
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect(keysWritten(store, true)).toEqual(['commitCalls', 'mark', 'noted', 'nudged', 'resumes', 'sessionRecord'])
+  expect(keysWritten(store, false)).toEqual(['ownCompact', 'pointer', 'transcriptPath'])
+})
+
+test('kept with the conversation: a request writes the count of automatic resumes only when it was not 0', async ($, on) => {
+  const store = keptStore(on)
+  world(on, $, 100_000)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await prompt($, 'Also add a test')
+  expect(store.writes.filter(write => write.key === 'resumes')).toEqual([])
+  store.live.set('resumes', 3)
+  await prompt($, 'continue')
+  expect(store.live.get('resumes')).toBe(0)
+})
+
+test('kept with the conversation: a resume brings back a busy mark, the requests and the files written', { options: pointerOnly }, async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $, 350_000)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await $.tool.call({ tool: 'Write', file_path: '/repo/src/parse.ts' } as never)
+  await setMark($, { state: 'busy', focus: 'Reading the failing test.' })
+  await endTurn($)
+  store.restart()
+  await $.classic.SessionStart({ source: 'resume', transcript_path: transcript })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  // The busy mark came back, so the soft limit does not compact.
+  await endTurn($)
+  expect(seen.summarized).toEqual([])
+  expect(seen.installed).toEqual([])
+  await setMark($, { state: 'boundary', focus: 'Next: deploy.' })
+  await endTurn($)
+  const pointer = seen.installed[0] ?? ''
+  expect(pointer).toContain('- Fix the parser\n')
+  expect(pointer).toContain('/repo/src/parse.ts\n')
+  expect(pointer).toContain(`## Transcript\n${transcript}`)
+})
+
+test('kept with the conversation: a fork brings back the requests and names its own transcript', { options: pointerOnly }, async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $, 250_000)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await endTurn($)
+  store.restart()
+  const forked = '/home/user/.claude/projects/repo/f0rk.jsonl'
+  await $.classic.SessionStart({ source: 'fork', transcript_path: forked })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await prompt($, 'Try the other approach')
+  await setMark($, { state: 'boundary', focus: 'Next: deploy.' })
+  await endTurn($)
+  const pointer = seen.installed[0] ?? ''
+  expect(pointer).toContain('- Fix the parser\n- Try the other approach\n')
+  expect(pointer).toContain(`## Transcript\n${forked}`)
+})
+
+test('kept with the conversation: a rewind puts back the mark and the record as they stood', { options: pointerOnly }, async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $, 350_000)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+  const before = new Map(store.kept)
+  await prompt($, 'Also rewrite the lexer')
+  await $.tool.call({ tool: 'Write', file_path: '/repo/src/lex.ts' } as never)
+  await setMark($, { state: 'busy', focus: 'Rewriting the lexer.' })
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+  store.rewind(before)
+  // Without the busy mark the soft limit compacts again.
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual', 'manual'])
+  await setMark($, { state: 'boundary', focus: 'Next: deploy.' })
+  await endTurn($)
+  const pointer = seen.installed[2] ?? ''
+  expect(pointer).toContain('- Fix the parser\n')
+  expect(pointer).not.toContain('lexer')
+  expect(pointer).not.toContain('/repo/src/lex.ts')
+})
+
+test('a /clear leaves the old transcript intact for resume while the new conversation starts fresh', async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $, 350_000)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await setMark($, { state: 'busy', focus: 'Reading the failing test.' })
+  await endTurn($)
+  expect(seen.summarized).toEqual([])
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  // `session.end` must not overwrite the old transcript's kept busy mark before the engine flushes it.
+  const oldTranscript = new Map(store.kept)
+  expect(oldTranscript.get('mark')).toEqual({ state: 'busy', focus: 'Reading the failing test.', resume: false })
+  // Engine clears live state and starts a new transcript for the new conversation after `/clear`.
+  store.clear()
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+  // Resuming the pre-clear conversation still restores its busy mark from the old transcript.
+  store.kept = oldTranscript
+  store.restart()
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+})
+
+test('pointer mode: long file paths and large marks stay within the 100k per-value state cap', () => {
+  let record = emptyRecord
+  for (let index = 0; index < 35; index += 1) {
+    const longPath = `/repo/${String(index).padStart(2, '0')}/${'segment/'.repeat(450)}file.ts`
+    record = addFile(record, longPath)
+  }
+  expect(JSON.stringify(record).length).toBeLessThanOrEqual(maxKeptChars)
+  expect(record.files.length + record.omittedFiles).toBe(35)
+  expect(record.omittedFiles).toBeGreaterThan(0)
+
+  const hugeMark = parseMark({ state: 'boundary', focus: 'x'.repeat(120_000), userSteps: 'y'.repeat(50_000) })
+  expect(hugeMark).not.toBeNull()
+  expect(JSON.stringify(hugeMark).length).toBeLessThanOrEqual(maxKeptChars)
+
+  // Clipping an emoji-filled oversized mark must not leave a trailing lone high surrogate.
+  for (const prefix of ['', 'a']) {
+    const emojiMark = parseMark({ state: 'busy', focus: `${prefix}${'😀'.repeat(60_000)}` })
+    expect(emojiMark).not.toBeNull()
+    expect(JSON.stringify(emojiMark).length).toBeLessThanOrEqual(maxKeptChars)
+    const lastCode = emojiMark!.focus.charCodeAt(emojiMark!.focus.length - 1)
+    expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false)
+  }
+
+  // Omitted files still show up in the pointer even when every file path had to be dropped for size.
+  expect(filesText({ ...emptyRecord, omittedFiles: 1 })).toBe('1 write to files not listed; search the transcript for them')
+  expect(filesText({ ...emptyRecord, omittedFiles: 3 })).toBe('3 writes to files not listed; search the transcript for them')
+})
+
+test('a kept value that comes back is checked: a boundary mark is dropped, junk becomes the empty value, and bounds apply', () => {
+  expect(restoredValue('mark', { state: 'busy', focus: 'Reading the test.', resume: true, extra: 1 })).toEqual({ state: 'busy', focus: 'Reading the test.', resume: false })
+  expect(restoredValue('mark', { state: 'boundary', focus: 'Next: deploy.', resume: true })).toBe(null)
+  expect(restoredValue('mark', { state: 'busy' })).toBe(null)
+  expect(restoredValue('mark', 'busy')).toBe(null)
+  const hugeRestoredMark = restoredValue('mark', { state: 'busy', focus: 'z'.repeat(120_000) })
+  expect(JSON.stringify(hugeRestoredMark).length).toBeLessThanOrEqual(maxKeptChars)
+  expect(restoredValue('noted', true)).toBe(true)
+  expect(restoredValue('nudged', 'yes')).toBe(false)
+  expect(restoredValue('resumes', 4)).toBe(4)
+  expect(restoredValue('resumes', -1)).toBe(0)
+  expect(restoredValue('resumes', 1.5)).toBe(0)
+  expect(restoredValue('resumes', Number.MAX_SAFE_INTEGER + 2)).toBe(0)
+  expect(restoredValue('commitCalls', ['a', 2, 'b'])).toEqual(['a', 'b'])
+  expect(restoredValue('commitCalls', Array.from({ length: 201 }, (_, index) => `c${index}`))).toHaveLength(200)
+  // Oversized commit ids cannot stall later commit tracking past the per-value cap.
+  expect(restoredValue('commitCalls', ['x'.repeat(99_900), 'c1'])).toEqual(['c1'])
+  const fittedCommits = fitCommitCalls(['x'.repeat(94_990), 'c1', 'c2'])
+  expect(fittedCommits).toEqual(['c1', 'c2'])
+  expect(JSON.stringify(fittedCommits).length).toBeLessThanOrEqual(maxKeptChars)
+  expect(restoredValue('sessionRecord', null)).toEqual(emptyRecord)
+  expect(restoredValue('sessionRecord', { requests: ['a', 1], files: 'x', omittedRequests: -2 })).toEqual({ ...emptyRecord, requests: ['a'] })
+  // Restored 90k-character request and hostMessage are clipped to the same 2,000-character limit as normal writes.
+  const hugeRestored = restoredValue('sessionRecord', {
+    requests: ['a'.repeat(90_000)],
+    hostMessage: 'b'.repeat(90_000),
+    omittedRequests: Number.MAX_SAFE_INTEGER + 2,
+    files: ['/dup.ts', '/dup.ts'],
+  }) as typeof emptyRecord
+  expect(hugeRestored.requests[0]!.length).toBeLessThan(2100)
+  expect(hugeRestored.hostMessage!.length).toBeLessThan(2100)
+  expect(hugeRestored.omittedRequests).toBe(0)
+  expect(hugeRestored.files).toEqual(['/dup.ts'])
+  // Counts near Number.MAX_SAFE_INTEGER saturate instead of overflowing to unsafe integers that reset to 0 on restore.
+  const saturated = restoredValue('sessionRecord', {
+    requests: Array.from({ length: 10 }, (_, index) => `r${index}`),
+    omittedRequests: Number.MAX_SAFE_INTEGER,
+    files: Array.from({ length: 42 }, (_, index) => `/f${index}`),
+    omittedFiles: Number.MAX_SAFE_INTEGER,
+    hostMessage: 'h',
+    hostMessages: Number.MAX_SAFE_INTEGER,
+  }) as typeof emptyRecord
+  expect(saturated.omittedRequests).toBe(Number.MAX_SAFE_INTEGER)
+  expect(saturated.omittedFiles).toBe(Number.MAX_SAFE_INTEGER)
+  expect(addRequest(saturated, 'r-next').omittedRequests).toBe(Number.MAX_SAFE_INTEGER)
+  expect(addFile(saturated, '/f-next').omittedFiles).toBe(Number.MAX_SAFE_INTEGER)
+  expect(addHostMessage(saturated, 'h-next').hostMessages).toBe(Number.MAX_SAFE_INTEGER)
+  expect((restoredValue('sessionRecord', saturated) as typeof emptyRecord).omittedRequests).toBe(Number.MAX_SAFE_INTEGER)
+  // More requests or files than the record keeps: the middle requests and the later files are only counted.
+  const requests = Array.from({ length: 10 }, (_, index) => `r${index}`)
+  const files = Array.from({ length: 42 }, (_, index) => `/f${index}`)
+  expect(restoredValue('sessionRecord', { requests, omittedRequests: 1, files, omittedFiles: 0, hostMessage: 'h' })).toEqual({
+    requests: ['r0', 'r1', 'r2', 'r5', 'r6', 'r7', 'r8', 'r9'],
+    omittedRequests: 3,
+    files: files.slice(0, 40),
+    omittedFiles: 2,
+    hostMessage: 'h',
+    hostMessages: 1,
+  })
+  // A value the plugin does not keep passes unchanged.
+  expect(restoredValue('ownCompact', 'pending')).toBe('pending')
 })
