@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -557,6 +557,31 @@ test("T3 Code's words typed in Claude Code itself are the user's request", async
   await $.prompt.submit({ text: '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nNext task.', wait: false, origin: { kind: 'sdk' } } as never)
   expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
   await $.prompt.submit({ text: 'Continue where you left off.', wait: false, origin: { kind: 'composer' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('End your turn now')
+})
+
+test("every prompt in a delegated task's thread is the delegating agent's", async ($, on) => {
+  mock.env(on, { T3CODE_THREAD_ID: 'thread:delegated-task:command%3Amcp%3Aabc' })
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  // An answer to the task's question: no line says who sent it.
+  await $.prompt.submit({ text: 'Which branch?\nmain', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+})
+
+test("a slash command's brief in a delegated task's thread is the delegating agent's", async ($, on) => {
+  mock.env(on, { T3CODE_THREAD_ID: 'thread:delegated-task:command%3Amcp%3Aabc' })
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: '/review the parser', command: 'review', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+})
+
+test("in an ordinary thread, a prompt without the agent's line is the user's", async ($, on) => {
+  mock.env(on, { T3CODE_THREAD_ID: '449f530b-ac10-4e1e-ab25-7cceea108a14' })
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: 'Fix the parser', wait: false, origin: { kind: 'sdk' } } as never)
   expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('End your turn now')
 })
 

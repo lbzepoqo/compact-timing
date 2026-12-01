@@ -707,7 +707,7 @@ export const agentTurnEnd =
   'This request came from another agent, which takes the end of this turn as your answer: nothing resumes after a compaction, so `resume` is ignored. Continue the remaining steps in this turn and end it only with your final answer; Claude Code compacts on its own if the context fills before then.'
 /** The tool description's line on it, and the Code Mode skill's. */
 export const agentResumeRule =
-  'When the current request came from another agent (its first line says so), the plugin ignores `resume`: that agent takes the end of the turn as your answer, so finish the steps in this turn.'
+  'When the current request came from another agent (its first line says so), or this is a T3 Code delegated task\'s thread, the plugin ignores `resume`: that agent takes the end of the turn as your answer, so finish the steps in this turn.'
 
 const addCount = (base: number, extra: number): number =>
   extra <= 0 ? base : base >= Number.MAX_SAFE_INTEGER - extra ? Number.MAX_SAFE_INTEGER : base + extra
@@ -1578,6 +1578,13 @@ export const isUserPrompt = (event: HookArgs<'prompt.submit'>[1]) =>
   ['composer', 'bridge', 'sdk'].includes(event.origin.kind) && event.command === undefined && event.isMeta === undefined
 
 /**
+ * T3 Code runs a delegated task's thread under an id that starts so, and the agent that delegated it takes the end of
+ * each turn there as the answer. Every prompt in that thread counts as that agent's, whatever its wording: an answer to
+ * the task's question or a slash command's brief carries no line that says who sent it.
+ */
+const delegatedThread = 'thread:delegated-task:'
+
+/**
  * A request from the user restarts the count of automatic resumes, then runs `onUserRequest`, and gets the context note
  * when one is due.
  */
@@ -1595,7 +1602,8 @@ export async function promptWithNote(
   // Read first: the count is kept with the conversation, and most requests find it at 0 already.
   if (isUserRequest && (await cells.resumes.read().catch(() => 1)) !== 0) await cells.resumes.update(() => 0).catch(() => undefined)
   // Read first, as above: most requests come from the same source as the one before.
-  const source = isUserRequest ? requestSource(event.text, event.origin.kind === 'sdk') : 'host'
+  const isDelegated = (await $.env.get('T3CODE_THREAD_ID').catch(() => undefined))?.startsWith(delegatedThread) === true
+  const source = isDelegated ? 'agent' : isUserRequest ? requestSource(event.text, event.origin.kind === 'sdk') : 'host'
   if (source !== 'host') {
     const isFromAgent = source === 'agent'
     if ((await cells.fromAgent.read().catch(() => !isFromAgent)) !== isFromAgent) await cells.fromAgent.update(() => isFromAgent).catch(() => undefined)
