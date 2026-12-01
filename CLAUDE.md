@@ -21,3 +21,14 @@ changelog. Then update the installed copies: `claude plugin marketplace update l
 claude plugin test . && (cd code-mode && claude plugin test .)
 ~/.bun/bin/bunx tsc --noEmit -p . && (cd code-mode && ~/.bun/bin/bunx tsc --noEmit -p .)
 ```
+
+`tsc` reads the Claude Code API types from `.claude-plugin/types/` (gitignored) in both folders. Claude Code rewrites
+them only when an interactive session loads the plugins; `claude -p` and `claude plugin test` leave them as they are.
+After a Claude Code update, start one and quit before typechecking, then check that the first line of
+`.claude-plugin/types/claude-code/index.d.ts` names the version `claude --version` prints. A folder Claude Code does not
+trust yet stops at the trust prompt instead.
+
+```sh
+tmux new -d -s types 'claude --plugin-dir . --plugin-dir ./code-mode'; sleep 5; tmux kill-session -t types
+head -1 .claude-plugin/types/claude-code/index.d.ts code-mode/.claude-plugin/types/claude-code/index.d.ts
+```
