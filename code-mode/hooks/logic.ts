@@ -151,7 +151,10 @@ export const markSchema = (isPointerMode = false) => ({
     ...(isPointerMode
       ? { userSteps: { type: 'string', description: 'With `boundary`: each step, command or question you gave the user that is still open, commands exactly.' } }
       : {}),
-    resume: { type: 'boolean', description: 'With `boundary`: steps of the current request remain, so compact and continue.' },
+    resume: {
+      type: 'boolean',
+      description: 'With `boundary`: steps of the current request remain, so compact and continue. Ignored when the request came from another agent.',
+    },
   },
   required: ['state'],
 })
@@ -164,7 +167,7 @@ export const markResult = (current: Mark, tokens: number | undefined, limits: Li
   if (isFromAgent && current.resume) return `The mark is \`boundary\`, without \`resume\`. ${agentTurnEnd}`
   const canCompact = current.state === 'boundary' && tokens !== undefined && tokens >= limits.boundaryTokens
   if (isFromAgent && canCompact)
-    return `The mark is \`boundary\`, and the plugin compacts when this turn ends. ${agentTurnEnd} If you are waiting for something (CI, a pull request, a background task), wait for it in this turn.`
+    return `The mark is \`boundary\`, and the plugin compacts when this turn ends. ${agentFinish} If you are waiting for something (CI, a pull request, a background task), wait for it in this turn.`
   // Twice a model set `boundary` while a pull request's CI ran, then ended the turn waiting for a run that no notice
   // would report, and the thread sat idle after the compaction until the user asked whether it was stuck.
   if (!current.resume && canCompact)
@@ -194,7 +197,7 @@ export const toolAddResume = 'add `resume` true'
  */
 export const sizeNudge = (tokens: number, toolName: string, resumeCall = toolResumeCall, isFromAgent = false) =>
   isFromAgent
-    ? `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. ${agentTurnEnd} Keep the work saved as you go (commits, a plan or notes file), so that compaction loses nothing.`
+    ? `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. ${agentFinish} Keep the work saved as you go (commits, a plan or notes file), so that compaction loses nothing.`
     : `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. As soon as the work is saved (a commit that succeeded among the calls you just made counts; otherwise the next commit, plan or notes file), call ${toolName} with ${resumeCall}, then end the turn.`
 
 /**
@@ -603,6 +606,9 @@ export const requestSource = (prompt: string): 'agent' | 'user' | 'host' => {
 }
 
 /** Said wherever the plugin would otherwise ask to end the turn, when the request came from another agent. */
+export const agentFinish =
+  'This request came from another agent, which takes the end of this turn as your answer. Finish the request in this turn and end it only with your final answer; Claude Code compacts on its own if the context fills before then.'
+/** The same, where the model asked for `resume`. */
 export const agentTurnEnd =
   'This request came from another agent, which takes the end of this turn as your answer: nothing resumes after a compaction, so `resume` is ignored. Continue the remaining steps in this turn and end it only with your final answer; Claude Code compacts on its own if the context fills before then.'
 /** The tool description's line on it, and the Code Mode skill's. */
@@ -1418,7 +1424,9 @@ export async function compactAtTurnEnd(
     if (!decision.compact || tokens === undefined) return
     // `current` is assigned inside the callback above, which TypeScript does not follow.
     const marked = current as Mark | null
-    $.ui.toast(`${plugin}: compacting at ${thousands(tokens)} tokens${decision.resume ? ', then resuming' : ''}`)
+    // For the toast only: the check after the compaction decides, since a request from another agent may arrive meanwhile.
+    const isResumeShown = decision.resume && !(await cells.fromAgent.read().catch(() => false))
+    $.ui.toast(`${plugin}: compacting at ${thousands(tokens)} tokens${isResumeShown ? ', then resuming' : ''}`)
     // `/compact` rather than `$.session.compact()`, which rejects in a headless or SDK session (T3 Code, `-p`).
     // The command runs once the session is idle and resolves after the compaction, in the terminal and the SDK alike.
     // `markOwnCompact` marks this run `pending`, and `settleCompaction` stores its outcome.

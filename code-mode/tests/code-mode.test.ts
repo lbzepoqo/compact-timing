@@ -520,6 +520,35 @@ test('a commit reminder that names resume comes with the size nudge', async ($, 
   expect(await resultRow($, 'toolu_6', 'text', 'Read')).not.toContain('the plugin can compact only between turns')
 })
 
+test('a request from another agent: the commit reminder, the size line and the size nudge ask to finish in this turn', async ($, on) => {
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nNext task.', wait: false, origin: { kind: 'sdk' } } as never)
+  await callRow($, [{ id: 'toolu_5', name: 'Bash', input: { command: 'git commit -qm one' } }])
+  const reminded = await resultRow($, 'toolu_5', '')
+  expect(reminded).toContain('continue them in this turn')
+  expect(reminded).not.toContain('`resume`')
+  expect(reminded).toContain('compact-timing: the context holds 320k tokens.')
+  expect(reminded).not.toContain('this commit is the point to set the mark')
+})
+
+test('a request from another agent: the size nudge alone does not ask to end the turn, and a typed request brings it back', async ($, on) => {
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nNext task.', wait: false, origin: { kind: 'sdk' } } as never)
+  await callRow($, [{ id: 'toolu_3', name: 'Read', input: { file_path: '/repo/a.ts' } }])
+  const nudged = await resultRow($, 'toolu_3', 'text', 'Read')
+  expect(nudged).toContain('holds 320k tokens')
+  expect(nudged).toContain('This request came from another agent')
+  expect(nudged).not.toContain('then end the turn')
+  await endTurn($)
+  // A host notice leaves the source as it was; a request typed into the thread makes it the user's again.
+  await $.prompt.submit({ text: 'compact-timing: an automatic prompt from a plugin', wait: false, origin: { kind: 'plugin' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+  await $.prompt.submit({ text: 'Go on with step 3.', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('End your turn now')
+})
+
 test('the size nudge comes once, on the first result at softTokens', async ($, on) => {
   world(on, $, 320_000)
   if (!(await isCodeModeLoaded($))) return
