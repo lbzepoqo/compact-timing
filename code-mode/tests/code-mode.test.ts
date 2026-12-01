@@ -545,7 +545,18 @@ test('a request from another agent: the size nudge alone does not ask to end the
   // A host notice leaves the source as it was; a request typed into the thread makes it the user's again.
   await $.prompt.submit({ text: 'compact-timing: an automatic prompt from a plugin', wait: false, origin: { kind: 'plugin' } } as never)
   expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+  await $.prompt.submit({ text: 'Continue where you left off.', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
   await $.prompt.submit({ text: 'Go on with step 3.', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('End your turn now')
+})
+
+test("T3 Code's words typed in Claude Code itself are the user's request", async ($, on) => {
+  world(on, $, 320_000)
+  if (!(await isCodeModeLoaded($))) return
+  await $.prompt.submit({ text: '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nNext task.', wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+  await $.prompt.submit({ text: 'Continue where you left off.', wait: false, origin: { kind: 'composer' } } as never)
   expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('End your turn now')
 })
 

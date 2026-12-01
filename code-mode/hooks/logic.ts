@@ -562,10 +562,12 @@ export const userRequest = (prompt: string): string | null => {
  * after its last `User message:` line, so that part is the request. A message another agent sends to a delegated thread
  * stays a request: it is that thread's task, and its first line already says who sent it.
  */
-// T3 Code's own wording, to the link, so a request the user types that starts the same way stays a request. After a
-// restart it sends the last two on their own, or the note before the second; they continue the request before them.
+// T3 Code's own wording, to a task id or link, so a request the user types that starts the same way stays a request:
+// a delegated task's result, end or question; a watched pull request's update, merge or close; a background task's
+// end. After a restart it sends the last two on their own, or the note before the second, with any attachments the
+// cut-short turn missed; they continue the request before them.
 const hostNotice =
-  /^(?:Delegated task node:delegated-task:\S+ \(|Update on pull request #\d+ \(https:\/\/\S+\), which |Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$| Your last turn was cut short, ))/
+  /^(?:Delegated tasks? node:delegated-task:\S|(?:Update on pull request|Pull request) #\d+ \(https:\/\/\S+\)(?:, which | was merged into | was closed without merging)|Background task completed\.$|Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$|\n\n\[Attached | Your last turn was cut short, ))/
 /**
  * What T3 Code puts before a message as context, then a `User message:` line and the message: a context handoff (one
  * heading per record, or one short heading for all), a side chat's framing, and its notes on background work a restart
@@ -573,24 +575,49 @@ const hostNotice =
  */
 const contextStart =
   /^(?:Context handoff \([a-z_]+(?: \/ [a-z_]+)?(?:, [a-z_]+)*\)(?::\n|\. \d+ handoff records; )|You are in a side chat beside the main thread\. |Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Note: Stop on this thread also stopped these delegated tasks before they finished\.)/
-const handoffUserMessage = '\nUser message:\n'
+/** What T3 Code puts between that context and the message that was sent. */
+const sentMessage = '\n\nUser message:\n'
+/**
+ * T3 Code starts a message another agent sends (a delegated task, a parent's follow-up, a message to another thread)
+ * with one of these lines. That agent takes the end of the turn as the answer: T3 Code reports the turn's last message
+ * as the task's result, and the agent's reply cuts off a turn the plugin resumed. All 9 resumes that failed in delegated
+ * threads from 2026-11-21 to 2026-11-29 ended so, 10 to 30 seconds in.
+ */
+const agentLine = String.raw`\[T3 Code: (?:the agent in T3 thread "[^"\n]*"(?: on linked environment "[^"\n]*")? sent this message, not the user\.\]|this message came through T3 Code's tools\b)`
+const agentFirst = new RegExp(`^${agentLine}`)
+/**
+ * After T3 Code's context, the message that was sent follows the last `User message:` line, unless an agent's message
+ * holds such a line of its own: then it follows the last one that the agent's line comes after. A handoff could quote an
+ * earlier agent's message so, and a request the user typed after it would count as the agent's and get no resume; that
+ * costs less than a delegated task that stops early, and T3 Code keeps that line out of the history it quotes.
+ */
+const agentAfterContext = new RegExp(`${sentMessage.replace(/\n/g, '\\n')}${agentLine}`, 'g')
+const sentAt = (text: string): number => {
+  const agentAt = [...text.matchAll(agentAfterContext)].at(-1)?.index ?? -1
+  return agentAt >= 0 ? agentAt : text.lastIndexOf(sentMessage)
+}
+
 /** T3 Code starts the whole prompt so when Claude's effort is ultrathink, and drops it the same way. */
 const effortPrefix = /^Ultrathink:\s*/i
 
 /** A prompt as T3 Code assembled it: one kind of line break, trimmed, without the effort prefix. */
 const hostPrompt = (prompt: string): string => prompt.replace(/\r\n?/g, '\n').trim().replace(effortPrefix, '')
 
-/** A prompt split into the request the user typed and the message the host sent, each as the record keeps it or null. */
-export const splitPrompt = (prompt: string): { request: string | null; host: string | null } => {
+/**
+ * A prompt split into the request the user typed and the message the host sent, each as the record keeps it or null.
+ * Only a prompt the host sent (`isHostSent`, origin `sdk`) can hold the host's text; one typed in Claude Code is a request.
+ */
+export const splitPrompt = (prompt: string, isHostSent = true): { request: string | null; host: string | null } => {
+  if (!isHostSent) return { request: userRequest(prompt), host: null }
   const text = hostPrompt(prompt)
   if (contextStart.test(text)) {
     // The trim took the line break after a `User message:` line with nothing typed after it (a prompt of attachments
     // only), and without it the search would find an older message quoted in the handoff.
     const untrimmed = `${text}\n`
-    const at = untrimmed.lastIndexOf(handoffUserMessage)
+    const at = sentAt(untrimmed)
     if (at >= 0) {
       // The typed part is classified too, in case the host wrapped one of its own notices.
-      const typed = splitPrompt(untrimmed.slice(at + handoffUserMessage.length))
+      const typed = splitPrompt(untrimmed.slice(at + sentMessage.length))
       return { request: typed.request, host: typed.host ?? userRequest(text.slice(0, at)) }
     }
     return { request: null, host: userRequest(text) }
@@ -600,26 +627,15 @@ export const splitPrompt = (prompt: string): { request: string | null; host: str
 }
 
 /**
- * T3 Code starts a message another agent sends (a delegated task, a parent's follow-up, a message to another thread)
- * with one of these lines. That agent takes the end of the turn as the answer: T3 Code reports the turn's last message
- * as the task's result, and the agent's reply cuts off a turn the plugin resumed. All 9 resumes that failed in delegated
- * threads from 2026-11-21 to 2026-11-29 ended so, 10 to 30 seconds in.
- */
-const agentLine = String.raw`\[T3 Code: (?:the agent in T3 thread "[^"\n]*"(?: on linked environment "[^"\n]*")? sent this message, not the user\.\]|this message came through T3 Code's tools\b)`
-/**
- * The line at the start of the prompt, or after any `User message:` line. The message after the last such line is not
- * always the one sent, since an agent's message may hold a line that reads so. A handoff may also quote an earlier
- * agent's message after one; then a request the user typed gets no resume, which costs less than a delegated task that
- * stops early.
- */
-const agentRequest = new RegExp(`^${agentLine}|${handoffUserMessage.replace(/\n/g, '\\n')}${agentLine}`)
-
-/**
  * Who a prompt that counts as a request came from: another agent, the user, or the host (a notice of T3 Code's own,
  * which leaves the answer for the request before it standing).
  */
-export const requestSource = (prompt: string): 'agent' | 'user' | 'host' => {
-  if (agentRequest.test(hostPrompt(prompt))) return 'agent'
+export const requestSource = (prompt: string, isHostSent = true): 'agent' | 'user' | 'host' => {
+  if (!isHostSent) return 'user'
+  const text = hostPrompt(prompt)
+  // Only after T3 Code's context: an agent's line quoted in a message the user typed leaves it the user's.
+  if (agentFirst.test(text) || (contextStart.test(text) && sentAt(text) >= 0 && agentFirst.test(text.slice(sentAt(text) + sentMessage.length))))
+    return 'agent'
   // Context ends with the message that was sent, which decides. A prompt with no text (attachments only) is the user's.
   const { request, host } = splitPrompt(prompt)
   return request === null && host !== null ? 'host' : 'user'
@@ -1521,7 +1537,7 @@ export async function promptWithNote(
   // Read first: the count is kept with the conversation, and most requests find it at 0 already.
   if (isUserRequest && (await cells.resumes.read().catch(() => 1)) !== 0) await cells.resumes.update(() => 0).catch(() => undefined)
   // Read first, as above: most requests come from the same source as the one before.
-  const source = isUserRequest ? requestSource(event.text) : 'host'
+  const source = isUserRequest ? requestSource(event.text, event.origin.kind === 'sdk') : 'host'
   if (source !== 'host') {
     const isFromAgent = source === 'agent'
     if ((await cells.fromAgent.read().catch(() => !isFromAgent)) !== isFromAgent) await cells.fromAgent.update(() => isFromAgent).catch(() => undefined)

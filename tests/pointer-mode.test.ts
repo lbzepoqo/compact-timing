@@ -523,6 +523,12 @@ test("a host's messages are split from the requests the user typed", () => {
   const note = 'Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own:\n- shell: bun test'
   expect(splitPrompt(`${note}\n\nUser message:\nFix the parser`)).toEqual({ request: 'Fix the parser', host: note })
   expect(splitPrompt(note)).toEqual({ request: null, host: note })
+  // An agent's brief that holds a `User message:` line of its own is kept whole, as the classifier reads it.
+  const linkedBrief = '[T3 Code: the agent in T3 thread "t2" on linked environment "vps" sent this message, not the user.]\n\nRun the review.\n\nUser message:\nExample only.'
+  const mergeBack = splitPrompt(`Context handoff (merge_back / fork_delta_summary):\nMerge-back context.\n\nUser message:\n${linkedBrief}`)
+  expect(mergeBack).toEqual({ request: linkedBrief, host: 'Context handoff (merge_back / fork_delta_summary):\nMerge-back context.' })
+  // A message typed in Claude Code is a request, even in the host's words.
+  expect(splitPrompt(delegated, false)).toEqual({ request: delegated, host: null })
   expect(splitPrompt(`Ultrathink:\n${delegated}`)).toEqual({ request: null, host: delegated })
   expect(splitPrompt('Ultrathink:\nFix the parser')).toEqual({ request: 'Fix the parser', host: null })
 })

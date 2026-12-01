@@ -175,15 +175,44 @@ test('a request is from another agent only when T3 Code says so on its first lin
   expect(requestSource('[T3 Code: scheduled task "radar" sent this prompt, not the user typing in this chat.]\nRun radar.')).toBe('user')
   // Quoted by the user rather than sent by an agent.
   expect(requestSource(`Why did the child stop after ${fromAgentThread}`)).toBe('user')
-  expect(requestSource('Delegated task node:delegated-task:command%3Amcp%3Aabc (Review PR #12) completed.')).toBe('host')
+  expect(requestSource('Delegated task node:delegated-task:command%3Amcp%3Aabc (Review PR #12) in child thread thread:delegated-task:command%3Amcp%3Aabc [completed]:\nNo findings.')).toBe('host')
   expect(requestSource('Update on pull request #541 (https://github.com/example/repo/pull/541), which T3 Code is watching for you: checks failed.')).toBe('host')
   expect(requestSource('Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own.')).toBe('host')
   expect(requestSource('Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished.')).toBe('host')
   // A prompt of attachments only.
   expect(requestSource('')).toBe('user')
   // A context handoff: the message after its last `User message:` line decides.
-  expect(requestSource(`Context handoff (claude_code):\nearlier turns\nUser message:\n${fromAgentThread}`)).toBe('agent')
-  expect(requestSource('Context handoff (claude_code):\nearlier turns\nUser message:\nFix the parser')).toBe('user')
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\n\nUser message:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource('Context handoff (claude_code):\nearlier turns\n\nUser message:\nFix the parser')).toBe('user')
+})
+
+// T3 Code's notices in its current wording, from its runtime.
+const taskId = 'node:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3Adef'
+const hostNotices = [
+  `Delegated task ${taskId} reached a terminal state. Use task_status with taskId ${taskId} to read the result.`,
+  `Delegated tasks ${taskId}, ${taskId}2 reached terminal states. Use task_status with each taskId to read the results.`,
+  `Delegated task ${taskId} in child thread thread:x [failed]. Use task_status with taskId ${taskId} to read the result.`,
+  `Delegated task ${taskId} asked a question and is still working. Read it with t3_pending_request action read.`,
+  `Delegated task ${taskId} is blocked on a question and cannot continue until it is answered.`,
+  'Pull request #541 (https://github.com/example/repo/pull/541) was merged into main by someone as 5ac3947, so T3 Code stopped watching it.',
+  'Pull request #541 (https://github.com/example/repo/pull/541) was closed without merging, so T3 Code stopped watching it. If it is reopened, call watch_pull_request to watch it again.',
+  'Background task completed.',
+  'Continue where you left off.\n\n[Attached image "shot.png" is saved at: /home/user/.t3/attachments/shot.png]',
+]
+
+test("T3 Code's current notices leave the source as it was, and a message typed in Claude Code is the user's", () => {
+  for (const notice of hostNotices) expect([notice, requestSource(notice)]).toEqual([notice, 'host'])
+  // The same words typed in Claude Code itself, not sent by the host.
+  for (const typed of ['Continue where you left off.', hostNotices[0] ?? '', fromAgentThread]) expect(requestSource(typed, false)).toBe('user')
+  expect(requestSource('Background task completed. What next?')).toBe('user')
+})
+
+test("an agent's line counts only at the start or after T3 Code's context", () => {
+  // Quoted in a message the user typed, after a line that reads like T3 Code's.
+  expect(requestSource(`Explain this transcript:\n\nUser message:\n${fromAgentThread}`)).toBe('user')
+  expect(requestSource(`Explain this transcript:\nUser message:\n${fromAgentThread}`)).toBe('user')
+  // After context, only after T3 Code's own separator, with its blank line.
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\nUser message:\n${fromAgentThread}\n\nUser message:\nFix it`)).toBe('user')
 })
 
 // T3 Code's other shapes of a prompt, from its runtime: a linked environment, the effort prefix, the context it puts
@@ -197,7 +226,7 @@ test("every shape of T3 Code's prompt is read for who sent the message in it", (
   expect(requestSource(linked)).toBe('agent')
   expect(requestSource(`Ultrathink:\n${fromAgentThread}`)).toBe('agent')
   expect(requestSource(`ultrathink: ${fromT3Tools}`)).toBe('agent')
-  expect(requestSource('Ultrathink:\nDelegated task node:delegated-task:command%3Amcp%3Aabc (Review PR #12) completed.')).toBe('host')
+  expect(requestSource(`Ultrathink:\n${hostNotices[0]}`)).toBe('host')
   expect(requestSource('Ultrathink:\nFix the parser')).toBe('user')
   // The headings of a merge-back and of many records, and a side chat's framing.
   expect(requestSource(`Context handoff (merge_back / fork_delta_summary):\nMerge-back context.\n\nUser message:\n${fromAgentThread}`)).toBe('agent')

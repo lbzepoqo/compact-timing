@@ -290,7 +290,7 @@ export const register: Register = (on, options) => {
   on('prompt.submit', ($, e, next) =>
     promptWithNote($, e, next, turnCells($), limits, isContextNoteOn, markTool, async () => {
       if (!isPointerMode) return
-      const { request, host } = splitPrompt(e.text)
+      const { request, host } = splitPrompt(e.text, e.origin.kind === 'sdk')
       if (request === null && host === null) return
       await keepRecord($, previous => {
         const withHost = host === null ? previous : addHostMessage(previous, host)
