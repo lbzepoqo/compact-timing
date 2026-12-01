@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { armedMark, busyLead, compactInstructions, contextNote, contextNoteDue, isCommit, limitOption, markResult, openUserSteps, ownCompactFailure, parseMark, pluginCompactArgs, resumePrompt, ruleText, shouldCompact, shouldNudge, shouldRemind, sizeNudge, summaryLabel, transcriptSearch, turnEnd } from '../hooks/register'
+import { agentResumeRule, armedMark, busyLead, commitReminder, compactInstructions, contextNote, contextNoteDue, isCommit, limitOption, markResult, openUserSteps, ownCompactFailure, parseMark, pluginCompactArgs, requestSource, restoredValue, resumePrompt, ruleText, shouldCompact, shouldNudge, shouldRemind, sizeLine, sizeNudge, summaryLabel, transcriptSearch, turnEnd } from '../hooks/register'
 
 const limits = { boundaryTokens: 200_000, softTokens: 300_000 }
 
@@ -162,4 +162,64 @@ test('a resume is stored only when the context can compact now', () => {
   expect(armedMark(resuming, 200_000, limits)).toEqual(resuming)
   expect(armedMark(resuming, 150_000, limits)).toEqual({ ...resuming, resume: false })
   expect(armedMark(resuming, undefined, limits)).toEqual({ ...resuming, resume: false })
+})
+
+// The first lines T3 Code puts on a message another agent sent, as T3 Code writes them.
+const fromAgentThread = '[T3 Code: the agent in T3 thread "thread-1" sent this message, not the user.]\n\nContinue the fix from the last commit.'
+const fromT3Tools = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nAct as the implementation sub-agent for this task."
+
+test('a request is from another agent only when T3 Code says so on its first line; its own notices leave the source as it was', () => {
+  expect(requestSource(fromAgentThread)).toBe('agent')
+  expect(requestSource(`\r\n${fromT3Tools}`)).toBe('agent')
+  expect(requestSource('Fix the parser')).toBe('user')
+  expect(requestSource('[T3 Code: scheduled task "radar" sent this prompt, not the user typing in this chat.]\nRun radar.')).toBe('user')
+  // Quoted by the user rather than sent by an agent.
+  expect(requestSource(`Why did the child stop after ${fromAgentThread}`)).toBe('user')
+  expect(requestSource('Delegated task node:delegated-task:command%3Amcp%3Aabc (Review PR #12) completed.')).toBe('host')
+  expect(requestSource('Update on pull request #541 (https://github.com/example/repo/pull/541), which T3 Code is watching for you: checks failed.')).toBe('host')
+  expect(requestSource('Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own.')).toBe('host')
+  expect(requestSource('Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished.')).toBe('host')
+  expect(requestSource('')).toBe('host')
+  // A context handoff: the message after its last `User message:` line decides.
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\nUser message:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource('Context handoff (claude_code):\nearlier turns\nUser message:\nFix the parser')).toBe('user')
+})
+
+test('a request from another agent never arms a resume, and every answer says to finish in this turn', () => {
+  const resuming = { state: 'boundary' as const, focus: 'x', resume: true }
+  const boundary = { state: 'boundary' as const, focus: 'x', resume: false }
+  expect(armedMark(resuming, 250_000, limits, true)).toEqual(boundary)
+  expect(armedMark(resuming, 250_000, limits)).toEqual(resuming)
+  for (const tokens of [250_000, 100_000, undefined]) {
+    const answer = markResult(resuming, tokens, limits, true)
+    expect(answer).toContain('without `resume`')
+    expect(answer).toContain('Continue the remaining steps in this turn')
+    expect(answer).not.toContain('End your turn now')
+  }
+  const large = markResult(boundary, 250_000, limits, true)
+  expect(large).toContain('the plugin compacts when this turn ends')
+  expect(large).toContain('wait for it in this turn.')
+  expect(large).not.toContain('set `resume`')
+  expect(markResult(boundary, 100_000, limits, true)).toBe('The mark is `boundary`.')
+  expect(markResult({ state: 'busy', focus: '' }, 250_000, limits, true)).toBe('The mark is `busy`.')
+})
+
+test('a request from another agent: the reminders never ask to end the turn', () => {
+  const nudge = sizeNudge(310_000, 'mark', undefined, true)
+  expect(nudge).toContain('holds 310k tokens')
+  expect(nudge).not.toContain('then end the turn')
+  expect(nudge).toContain('Keep the work saved as you go')
+  expect(sizeNudge(310_000, 'mark')).toContain('then end the turn')
+  expect(sizeLine(310_000, true)).toBe('compact-timing: the context holds 310k tokens.')
+  const reminder = commitReminder('mark', null, undefined, true)
+  expect(reminder).not.toContain('`resume`')
+  expect(reminder).toContain('continue them in this turn')
+  expect(commitReminder('mark', { state: 'busy', focus: '' }, undefined, true)).toBe(commitReminder('mark', { state: 'busy', focus: '' }))
+  expect(ruleText(limits)).toContain(agentResumeRule)
+})
+
+test('whether the request came from another agent comes back with the conversation as a boolean', () => {
+  expect(restoredValue('fromAgent', true)).toBe(true)
+  expect(restoredValue('fromAgent', 'yes')).toBe(false)
+  expect(restoredValue('fromAgent', undefined)).toBe(false)
 })

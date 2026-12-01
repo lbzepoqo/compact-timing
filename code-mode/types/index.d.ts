@@ -1,12 +1,13 @@
 declare module 'claude-code' {
   interface PluginState {
-    // `mark`, `noted`, `nudged` and `resumes` are kept with the conversation (`lasts: "transcript"`); the others last
+    // `mark`, `noted`, `nudged`, `resumes` and `fromAgent` are kept with the conversation (`lasts: "transcript"`); the others last
     // for the session.
     'compact-timing-code-mode': {
       mark: { state: 'busy' | 'boundary'; focus: string; resume?: boolean; userSteps?: string } | null
       noted: boolean
       nudged: boolean
       resumes: number
+      fromAgent: boolean
       ownCompact: 'pending' | { skip: string | null; isPointer?: boolean; summaryReason?: string } | null
       // The shell commands of the main conversation's commit calls whose result has not come yet, by call id.
       commands: Record<string, { tool: string; command: string }>

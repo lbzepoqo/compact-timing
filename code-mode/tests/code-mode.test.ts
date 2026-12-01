@@ -267,6 +267,17 @@ test('with resume, the plugin compacts and sends the focus back as a prompt', as
   expect(seen.prompts.some(prompt => prompt.includes('Next: step 3.'))).toBe(true)
 })
 
+test('a request from another agent: the skill ignores resume, and the turn compacts without a resume prompt', async ($, on) => {
+  const seen = world(on, $, 250_000)
+  if (!(await isCodeModeLoaded($))) return
+  const brief = '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nAct as the implementation sub-agent.'
+  await $.prompt.submit({ text: brief, wait: false, origin: { kind: 'sdk' } } as never)
+  expect(await callSkill($, 'boundary resume\nNext: step 3.')).toContain('without `resume`')
+  await endTurn($)
+  expect(seen.compacts).toHaveLength(1)
+  expect(seen.prompts).toEqual([brief])
+})
+
 test('a busy mark holds the compaction off at any size', async ($, on) => {
   const seen = world(on, $, 400_000)
   if (!(await isCodeModeLoaded($))) return
@@ -561,8 +572,9 @@ test('kept with the conversation: the mark and the reminder flags are written wi
   await callRow($, [{ id: 's1', name: 'REPL', input: { code: 'await Bash({ command: "git commit -qm y" })' } }])
   await callSkill($, 'boundary resume\nNext: step 3.')
   await endTurn($)
+  await $.prompt.submit({ text: '[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\nNext task.', wait: false, origin: { kind: 'sdk' } } as never)
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
-  expect(keysWritten(store, true)).toEqual(['mark', 'noted', 'nudged', 'resumes'])
+  expect(keysWritten(store, true)).toEqual(['fromAgent', 'mark', 'noted', 'nudged', 'resumes'])
   expect(keysWritten(store, false)).toEqual(['commands', 'markCalls', 'ownCompact', 'script'])
 })
 

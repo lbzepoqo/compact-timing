@@ -52,7 +52,7 @@ import type { Holds, Limits, Mark, OwnCompact, PointerOutcome, PointerParts, Poi
 export * from '../code-mode/hooks/logic'
 
 // The last mark the model set in this session. Values are held per session, so sessions do not see
-// each other's marks. `mark`, `noted`, `nudged`, `resumes`, `sessionRecord` and `commitCalls` are kept with the
+// each other's marks. `mark`, `noted`, `nudged`, `resumes`, `fromAgent`, `sessionRecord` and `commitCalls` are kept with the
 // conversation (`lasts: "transcript"`): a resume or a fork brings them back, a rewind puts back what stood at that point,
 // and a `/clear` starts them over. Every write of one goes through `turnCells`, `keepRecord` or `keepCommitCalls`, as a
 // single write without `lasts` would stop the value coming back. The others last only while one compaction runs, or
@@ -64,6 +64,8 @@ const noted = atom({ plugin: 'compact-timing', key: 'noted' } as const, false)
 const nudged = atom({ plugin: 'compact-timing', key: 'nudged' } as const, false)
 // Automatic resumes since the user's last request, so a model that always sets `resume` cannot run unattended for long.
 const resumes = atom({ plugin: 'compact-timing', key: 'resumes' } as const, 0)
+// Whether the newest request came from another agent, which takes the end of the turn as the answer: no resume then.
+const fromAgent = atom({ plugin: 'compact-timing', key: 'fromAgent' } as const, false)
 const ownCompact = atom({ plugin: 'compact-timing', key: 'ownCompact' } as const, null as OwnCompact)
 const pointer = atom({ plugin: 'compact-timing', key: 'pointer' } as const, null as PointerParts | null)
 // Only classic hook events carry the transcript path; pointer mode records it from SessionStart and UserPromptSubmit.
@@ -93,6 +95,7 @@ function turnCells($: StateDollar): TurnCells {
     noted: { read: () => read($, noted), update: change => update($, noted, change, { lasts: 'transcript' }) },
     nudged: { read: () => read($, nudged), update: change => update($, nudged, change, { lasts: 'transcript' }) },
     resumes: { read: () => read($, resumes), update: change => update($, resumes, change, { lasts: 'transcript' }) },
+    fromAgent: { read: () => read($, fromAgent), update: change => update($, fromAgent, change, { lasts: 'transcript' }) },
     ownCompact: { read: () => read($, ownCompact), update: change => update($, ownCompact, change) },
   }
 }
@@ -212,7 +215,8 @@ export const register: Register = (on, options) => {
       if (!parsed) return { result: 'The mark was not set: state must be `boundary` or `busy`.' }
       const isPointerMark = isPointerMode && parsed.state === 'boundary'
       const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
-      const stored = armedMark(parsed, tokens, limits)
+      const isFromAgent = parsed.state === 'boundary' ? await read($, fromAgent).catch(() => false) : false
+      const stored = armedMark(parsed, tokens, limits, isFromAgent)
       const isStored = await turnCells($).mark.update(() => stored).then(() => true, () => false)
       if (!isStored) return { result: 'The mark was not set: the plugin could not store it.' }
       // Only when this mark can compact: below boundaryTokens, or at an unknown size, no pointer is made and the
@@ -226,7 +230,7 @@ export const register: Register = (on, options) => {
           advice = []
         }
       }
-      return { result: [markResult(parsed, tokens, limits), ...advice].join('\n') }
+      return { result: [markResult(parsed, tokens, limits, isFromAgent), ...advice].join('\n') }
     }
     const input = e as unknown as Record<string, unknown>
     const isCommitCommand = isCommitCall(e.tool, input)
@@ -250,15 +254,16 @@ export const register: Register = (on, options) => {
     }
     const isNudged = await read($, nudged).catch(() => true)
     if (!isCommitCommand && isNudged) return result
-    const [current, tokens] = await Promise.all([
+    const [current, tokens, isFromAgent] = await Promise.all([
       read($, mark).catch(() => null),
       $.session.usage().then(usage => usage.context.tokens).catch(() => undefined),
+      read($, fromAgent).catch(() => false),
     ])
     // The reflog is read only in pointer mode, where it also catches a commit whose own output was sent away.
     const isCommitting = isCommitMade || isRemindableCommit(e.tool, input, result.text, current)
     const context: string[] = []
     const isReminded = isCommitting && shouldRemind(current, tokens, limits)
-    if (isReminded) context.push(commitReminder(markTool, current))
+    if (isReminded) context.push(commitReminder(markTool, current, undefined, isFromAgent))
     // The nudge comes with a commit reminder too, since only it says how many tokens the context holds. The reminder
     // that names `resume` already says to set the mark now, so then only the size is added.
     const isResumeReminded = isReminded && current?.state !== 'busy'
@@ -269,7 +274,7 @@ export const register: Register = (on, options) => {
         isFirst = !previous
         return true
       }).then(() => true, () => false)
-      if (isStored && isFirst) context.push(isResumeReminded ? sizeLine(tokens) : sizeNudge(tokens, markTool))
+      if (isStored && isFirst) context.push(isResumeReminded ? sizeLine(tokens, isFromAgent) : sizeNudge(tokens, markTool, undefined, isFromAgent))
     }
     return context.length ? { ...result, context: [...(result.context ?? []), ...context] } : result
   })

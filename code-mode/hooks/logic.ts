@@ -130,7 +130,7 @@ export const ruleText = (limits: Limits, isPointerMode = false, isAdaptive = fal
     '- `busy`: call before a step whose details exist only in the conversation, such as a debugging sequence or reading test output. The plugin does not compact while the mark is `busy`. Call with `boundary` when the step is done.',
     isPointerMode ? `- \`focus\`: ${pointerFocus(isAdaptive)}` : '- `focus`: what the summary must keep: the next step, open decisions, file paths.',
     ...(isPointerMode ? [`- \`userSteps\`: ${pointerUserSteps}`] : []),
-    '- `resume`: set it with `boundary` when steps of the current request remain. Then end the turn: the plugin compacts and sends the focus back as a prompt, so the work continues. The plugin can compact only between turns, so a long turn otherwise keeps growing.',
+    `- \`resume\`: set it with \`boundary\` when steps of the current request remain. Then end the turn: the plugin compacts and sends the focus back as a prompt, so the work continues. The plugin can compact only between turns, so a long turn otherwise keeps growing. ${agentResumeRule}`,
     `Without a mark the plugin compacts at ${thousands(limits.softTokens)} tokens. A \`/compact\` clears a \`boundary\` mark but not a \`busy\` one; Claude Code's own compaction clears either.`,
   ].join('\n')
 
@@ -156,11 +156,18 @@ export const markSchema = (isPointerMode = false) => ({
   required: ['state'],
 })
 
-/** The mark tool's answer: with `resume` it says whether to end the turn now, since that depends on the size. */
-export const markResult = (current: Mark, tokens: number | undefined, limits: Limits): string => {
+/**
+ * The mark tool's answer: with `resume` it says whether to end the turn now, since that depends on the size. When the
+ * request came from another agent (`isFromAgent`), `resume` is ignored and the answer says to finish in this turn.
+ */
+export const markResult = (current: Mark, tokens: number | undefined, limits: Limits, isFromAgent = false): string => {
+  if (isFromAgent && current.resume) return `The mark is \`boundary\`, without \`resume\`. ${agentTurnEnd}`
+  const canCompact = current.state === 'boundary' && tokens !== undefined && tokens >= limits.boundaryTokens
+  if (isFromAgent && canCompact)
+    return `The mark is \`boundary\`, and the plugin compacts when this turn ends. ${agentTurnEnd} If you are waiting for something (CI, a pull request, a background task), wait for it in this turn.`
   // Twice a model set `boundary` while a pull request's CI ran, then ended the turn waiting for a run that no notice
   // would report, and the thread sat idle after the compaction until the user asked whether it was stuck.
-  if (!current.resume && current.state === 'boundary' && tokens !== undefined && tokens >= limits.boundaryTokens)
+  if (!current.resume && canCompact)
     return 'The mark is `boundary`, and the plugin compacts when this turn ends. Nothing runs after that until a new prompt arrives: if you are waiting for something (CI, a pull request, a background task), end the turn only when something will send a prompt once it is done; otherwise wait for it in this turn, or set `resume` if steps remain.'
   if (!current.resume) return `The mark is \`${current.state}\`.`
   if (tokens !== undefined && tokens >= limits.boundaryTokens)
@@ -170,25 +177,34 @@ export const markResult = (current: Mark, tokens: number | undefined, limits: Li
 
 /**
  * The mark as stored: `resume` only when the context is large enough to compact now. Otherwise the answer says to
- * continue, and a resume left armed would send a "continue" prompt after the request is already done.
+ * continue, and a resume left armed would send a "continue" prompt after the request is already done. Never when the
+ * request came from another agent (`isFromAgent`): see `agentTurnEnd`.
  */
-export const armedMark = (current: Mark, tokens: number | undefined, limits: Limits): Mark =>
-  current.resume && (tokens === undefined || tokens < limits.boundaryTokens) ? { ...current, resume: false } : current
+export const armedMark = (current: Mark, tokens: number | undefined, limits: Limits, isFromAgent = false): Mark =>
+  current.resume && (isFromAgent || tokens === undefined || tokens < limits.boundaryTokens) ? { ...current, resume: false } : current
 
 /** How a resume mark is asked for: the tool takes fields, the Code Mode skill takes lines. */
 export const toolResumeCall = '`boundary`, `resume` true and a focus listing the remaining steps'
 export const toolAddResume = 'add `resume` true'
 
-/** Once per period inside a turn: a long turn is where the plugin falls behind, since it compacts only between turns. */
-export const sizeNudge = (tokens: number, toolName: string, resumeCall = toolResumeCall) =>
-  `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. As soon as the work is saved (a commit that succeeded among the calls you just made counts; otherwise the next commit, plan or notes file), call ${toolName} with ${resumeCall}, then end the turn.`
+/**
+ * Once per period inside a turn: a long turn is where the plugin falls behind, since it compacts only between turns.
+ * When the request came from another agent, ending the turn would end the task, so the nudge asks only that the work
+ * be saved for Claude Code's own compaction.
+ */
+export const sizeNudge = (tokens: number, toolName: string, resumeCall = toolResumeCall, isFromAgent = false) =>
+  isFromAgent
+    ? `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. ${agentTurnEnd} Keep the work saved as you go (commits, a plan or notes file), so that compaction loses nothing.`
+    : `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns. As soon as the work is saved (a commit that succeeded among the calls you just made counts; otherwise the next commit, plan or notes file), call ${toolName} with ${resumeCall}, then end the turn.`
 
 /**
  * The size nudge's place when a commit reminder that names `resume` comes on the same result: the reminder already says
  * what to do now, and the full nudge would repeat it at more length. Only the size is added.
  */
-export const sizeLine = (tokens: number) =>
-  `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns, so this commit is the point to set the mark.`
+export const sizeLine = (tokens: number, isFromAgent = false) =>
+  isFromAgent
+    ? `compact-timing: the context holds ${thousands(tokens)} tokens.`
+    : `compact-timing: the context holds ${thousands(tokens)} tokens, and the plugin can compact only between turns, so this commit is the point to set the mark.`
 
 /**
  * Whether a tool result inside a turn gets the size nudge: from `softTokens`, once, and not when a resume is armed.
@@ -472,11 +488,13 @@ export const isRemindableCommit = (tool: string, input: Record<string, unknown>,
  * Read right after a commit's result. The tool description alone is often missed, so the reminder
  * comes at the moment a boundary is most likely.
  */
-export const commitReminder = (toolName: string, current: Mark | null, addResume = toolAddResume) =>
+export const commitReminder = (toolName: string, current: Mark | null, addResume = toolAddResume, isFromAgent = false) =>
   current?.state === 'busy'
     ? `compact-timing: the mark is \`busy\`. If the step whose details exist only in the conversation is done, call ${toolName} with \`boundary\` and a focus: the next step and open decisions.`
     : [
-        `compact-timing: this commit saved work outside the conversation. If a task or milestone is done, call ${toolName} with \`boundary\` and a focus: the next step and open decisions. If steps of the current request remain, ${addResume} and end the turn.`,
+        isFromAgent
+          ? `compact-timing: this commit saved work outside the conversation. If the request is done, call ${toolName} with \`boundary\` and a focus before your final answer. If steps remain, continue them in this turn: this request came from another agent, which takes the end of the turn as your answer, so nothing resumes after a compaction.`
+          : `compact-timing: this commit saved work outside the conversation. If a task or milestone is done, call ${toolName} with \`boundary\` and a focus: the next step and open decisions. If steps of the current request remain, ${addResume} and end the turn.`,
         'If the work continues and its details exist only in the conversation, call it with `busy` instead.',
       ].join(' ')
 
@@ -560,6 +578,36 @@ export const splitPrompt = (prompt: string): { request: string | null; host: str
   const typed = splitPrompt(untrimmed.slice(at + handoffUserMessage.length))
   return { request: typed.request, host: typed.host ?? userRequest(text.slice(0, at)) }
 }
+
+/**
+ * T3 Code starts a message another agent sends (a delegated task, a parent's follow-up, a message to another thread)
+ * with one of these lines. That agent takes the end of the turn as the answer: T3 Code reports the turn's last message
+ * as the task's result, and the agent's reply cuts off a turn the plugin resumed. All 9 resumes that failed in delegated
+ * threads from 2026-11-21 to 2026-11-29 ended so, 10 to 30 seconds in.
+ */
+const agentRequest = /^\[T3 Code: (?:the agent in T3 thread "[^"\n]*" sent this message, not the user\.\]|this message came through T3 Code's tools\b)/
+/** T3 Code's own notes after its server restarted: they continue whatever request came before. */
+const hostNote = /^(?:Note: the T3 server restarted, and this background work was cancelled before it finished\.|Continue where you left off\. Your last turn was cut short, )/
+
+/**
+ * Who a prompt that counts as a request came from: another agent, the user, or the host (a notice of T3 Code's own,
+ * which leaves the answer for the request before it standing).
+ */
+export const requestSource = (prompt: string): 'agent' | 'user' | 'host' => {
+  const text = prompt.replace(/\r\n?/g, '\n').trim()
+  if (hostNote.test(text)) return 'host'
+  // A context handoff ends with the message that was sent, which decides.
+  const { request } = splitPrompt(text)
+  if (request === null) return 'host'
+  return agentRequest.test(request) ? 'agent' : 'user'
+}
+
+/** Said wherever the plugin would otherwise ask to end the turn, when the request came from another agent. */
+export const agentTurnEnd =
+  'This request came from another agent, which takes the end of this turn as your answer: nothing resumes after a compaction, so `resume` is ignored. Continue the remaining steps in this turn and end it only with your final answer; Claude Code compacts on its own if the context fills before then.'
+/** The tool description's line on it, and the Code Mode skill's. */
+export const agentResumeRule =
+  'When the current request came from another agent (its first line says so), the plugin ignores `resume`: that agent takes the end of the turn as your answer, so finish the steps in this turn.'
 
 const addCount = (base: number, extra: number): number =>
   extra <= 0 ? base : base >= Number.MAX_SAFE_INTEGER - extra ? Number.MAX_SAFE_INTEGER : base + extra
@@ -675,6 +723,7 @@ export const restoredValue = (key: string, value: unknown): unknown => {
       return restoredMark(value)
     case 'noted':
     case 'nudged':
+    case 'fromAgent':
       return value === true
     case 'resumes':
       return countOf(value)
@@ -1327,6 +1376,8 @@ export type TurnCells = {
   noted: Cell<boolean>
   nudged: Cell<boolean>
   resumes: Cell<number>
+  // Whether the newest request came from another agent (`requestSource`); a host's notice leaves it as it was.
+  fromAgent: Cell<boolean>
   ownCompact: Cell<OwnCompact>
 }
 
@@ -1395,6 +1446,11 @@ export async function compactAtTurnEnd(
     if (pointerStep && reason) $.ui.log(`${plugin}: pointer mode made a summary and added the pointer's parts after it, because ${reason}`)
     else if (pointerStep && isPrepared && !isPointer) $.ui.log(`${plugin}: pointer mode fell back to a summary for this compaction`)
     if (!decision.resume) return
+    // The mark tool already drops `resume` for a request from another agent; this holds if one was stored before.
+    if (await cells.fromAgent.read().catch(() => false)) {
+      $.ui.log(`${plugin}: no resume, since the request came from another agent, which takes the end of the turn as the answer`)
+      return
+    }
     let count = 0
     await cells.resumes.update(previous => (count = previous + 1))
     if (count > maxResumes) {
@@ -1434,6 +1490,12 @@ export async function promptWithNote(
   const isUserRequest = isUserPrompt(event)
   // Read first: the count is kept with the conversation, and most requests find it at 0 already.
   if (isUserRequest && (await cells.resumes.read().catch(() => 1)) !== 0) await cells.resumes.update(() => 0).catch(() => undefined)
+  // Read first, as above: most requests come from the same source as the one before.
+  const source = isUserRequest ? requestSource(event.text) : 'host'
+  if (source !== 'host') {
+    const isFromAgent = source === 'agent'
+    if ((await cells.fromAgent.read().catch(() => !isFromAgent)) !== isFromAgent) await cells.fromAgent.update(() => isFromAgent).catch(() => undefined)
+  }
   if (isUserRequest && onUserRequest) await onUserRequest().catch(() => undefined)
   if (!isContextNoteOn || !isUserRequest) return next(event)
   const [previous, tokens] = await Promise.all([

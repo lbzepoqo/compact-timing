@@ -1,6 +1,6 @@
 declare module 'claude-code' {
   interface PluginState {
-    // `mark`, `noted`, `nudged`, `resumes`, `sessionRecord` and `commitCalls` are kept with the conversation
+    // `mark`, `noted`, `nudged`, `resumes`, `fromAgent`, `sessionRecord` and `commitCalls` are kept with the conversation
     // (`lasts: "transcript"`); the others last for the session.
     'compact-timing': {
       // `resume` is absent in a mark stored by a version before 0.9.0; `userSteps` is set only in pointer mode.
@@ -8,6 +8,7 @@ declare module 'claude-code' {
       noted: boolean
       nudged: boolean
       resumes: number
+      fromAgent: boolean
       ownCompact: 'pending' | { skip: string | null; isPointer?: boolean; summaryReason?: string } | null
       pointer: { tokens: number; focus: string; userSteps: string; requests: string; files: string; uncommitted: string; transcriptPath: string; commits: string } | null
       transcriptPath: string

@@ -1501,6 +1501,62 @@ const keptStore = (on: On): KeptStore => {
 }
 const keysWritten = (store: KeptStore, isKept: boolean) => [...new Set(store.writes.filter(write => write.isKept === isKept).map(write => write.key))].sort()
 
+const agentBrief = '[T3 Code: the agent in T3 thread "thread-1" sent this message, not the user.]\n\nAct as the implementation sub-agent.'
+
+test('a request from another agent: a boundary with resume compacts at the end of the turn but sends no resume prompt', async ($, on) => {
+  const seen = world(on, $)
+  await start($)
+  await prompt($, agentBrief)
+  expect(await markAnswer($, { state: 'boundary', focus: 'Next: step 3.', resume: true })).toContain('without `resume`')
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+  expect(seen.prompts).toEqual([agentBrief])
+  // T3 Code's notices and a background task's notice leave the source as it was.
+  await prompt($, 'Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own.')
+  await prompt($, '<task-notification>done</task-notification>', 'task-notification')
+  expect(await markAnswer($, { state: 'boundary', focus: 'Next: step 4.', resume: true })).toContain('without `resume`')
+  // The user typing into the thread is a request from the user again.
+  await endTurn($)
+  await prompt($, 'Also add a test')
+  expect(await markAnswer($, { state: 'boundary', focus: 'Next: step 5.', resume: true })).toContain('End your turn now')
+  await endTurn($)
+  expect(seen.prompts.at(-1)).toContain('mark you set with `resume`')
+})
+
+test('a request from another agent: a resume armed before it arrived is not sent', async ($, on) => {
+  const seen = world(on, $)
+  await start($)
+  await prompt($, 'Fix the parser')
+  await setMark($, { state: 'boundary', focus: 'Next: step 3.', resume: true })
+  await prompt($, agentBrief)
+  await endTurn($)
+  expect(seen.summarized).toEqual(['manual'])
+  expect(seen.prompts).toEqual(['Fix the parser', agentBrief])
+  expect(seen.logs.some(line => line.includes('no resume, since the request came from another agent'))).toBe(true)
+})
+
+test('a request from another agent: the commit reminder and the size nudge ask to finish in this turn', async ($, on) => {
+  world(on, $, 310_000)
+  await start($)
+  await prompt($, agentBrief)
+  const context = async (command: string) => ((await $.tool.call({ tool: 'Bash', command } as never)) as { context?: string[] }).context ?? []
+  const first = await context('git commit -qm one')
+  expect(first.length).toBe(2)
+  expect(first[0]).toContain('continue them in this turn')
+  expect(first[0]).not.toContain('`resume`')
+  expect(first[1]).toBe('compact-timing: the context holds 310k tokens.')
+})
+
+test('a request from another agent: the size nudge alone does not ask to end the turn', async ($, on) => {
+  world(on, $, 310_000)
+  await start($)
+  await prompt($, agentBrief)
+  const context = ((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)) as { context?: string[] }).context ?? []
+  expect(context.length).toBe(1)
+  expect(context[0]).toContain('holds 310k tokens')
+  expect(context[0]).not.toContain('then end the turn')
+})
+
 test('kept with the conversation: every write of a kept value says so, and no write of another does', { options: pointerOnly }, async ($, on) => {
   const store = keptStore(on)
   world(on, $, 250_000, { toolCall: input => ({ result: 'ok', text: input.command === 'git commit -m x' ? '[main 5815a99] x\n 1 file changed' : undefined }) })
@@ -1511,8 +1567,9 @@ test('kept with the conversation: every write of a kept value says so, and no wr
   await setMark($, { state: 'boundary', focus: 'Next: deploy.', resume: true })
   await endTurn($)
   await prompt($, 'Next task')
+  await prompt($, agentBrief)
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
-  expect(keysWritten(store, true)).toEqual(['commitCalls', 'mark', 'noted', 'nudged', 'resumes', 'sessionRecord'])
+  expect(keysWritten(store, true)).toEqual(['commitCalls', 'fromAgent', 'mark', 'noted', 'nudged', 'resumes', 'sessionRecord'])
   expect(keysWritten(store, false)).toEqual(['ownCompact', 'pointer', 'transcriptPath'])
 })
 

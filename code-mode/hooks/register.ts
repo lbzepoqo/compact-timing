@@ -43,7 +43,7 @@ import type { Holds, Limits, Mark, MarkCall, OwnCompact, PendingCommand, Same, T
 // No pointer mode: in Code Mode those rows hold no output, which its work digest needs.
 
 const plugin = 'compact-timing-code-mode'
-// `mark`, `noted`, `nudged` and `resumes` are kept with the conversation (`lasts: "transcript"`): a resume or a fork
+// `mark`, `noted`, `nudged`, `resumes` and `fromAgent` are kept with the conversation (`lasts: "transcript"`): a resume or a fork
 // brings them back, a rewind puts back what stood at that point, and a `/clear` starts them over. Every write of one goes
 // through `turnCells`, as a single write without `lasts` would stop the value coming back. The others last a turn or a
 // compaction.
@@ -51,6 +51,7 @@ const mark = atom({ plugin: 'compact-timing-code-mode', key: 'mark' } as const, 
 const noted = atom({ plugin: 'compact-timing-code-mode', key: 'noted' } as const, false)
 const nudged = atom({ plugin: 'compact-timing-code-mode', key: 'nudged' } as const, false)
 const resumes = atom({ plugin: 'compact-timing-code-mode', key: 'resumes' } as const, 0)
+const fromAgent = atom({ plugin: 'compact-timing-code-mode', key: 'fromAgent' } as const, false)
 const ownCompact = atom({ plugin: 'compact-timing-code-mode', key: 'ownCompact' } as const, null as OwnCompact)
 const commands = atom({ plugin: 'compact-timing-code-mode', key: 'commands' } as const, {} as Record<string, PendingCommand>)
 const markCalls = atom({ plugin: 'compact-timing-code-mode', key: 'markCalls' } as const, [] as MarkCall[])
@@ -104,6 +105,7 @@ function turnCells($: StateDollar): TurnCells {
     noted: { read: () => read($, noted), update: change => update($, noted, change, { lasts: 'transcript' }) },
     nudged: { read: () => read($, nudged), update: change => update($, nudged, change, { lasts: 'transcript' }) },
     resumes: { read: () => read($, resumes), update: change => update($, resumes, change, { lasts: 'transcript' }) },
+    fromAgent: { read: () => read($, fromAgent), update: change => update($, fromAgent, change, { lasts: 'transcript' }) },
     ownCompact: { read: () => read($, ownCompact), update: change => update($, ownCompact, change) },
   }
 }
@@ -161,9 +163,10 @@ export const register: Register = (on, options) => {
     const notes = new Map<Block, string[]>()
     const add = (block: Block, text: string) => notes.set(block, [...(notes.get(block) ?? []), text])
     try {
-      const [current, tokens] = await Promise.all([
+      const [current, tokens, isFromAgent] = await Promise.all([
         read($, mark).catch(() => null),
         $.session.usage().then(usage => usage.context.tokens).catch(() => undefined),
+        read($, fromAgent).catch(() => false),
       ])
       // The scripts' reminder is given once (`ScriptRun`); also within this row, as the store may fail.
       const isScriptRow = [...calls.keys()].some(block => isScriptCallId(block.tool_use_id))
@@ -193,7 +196,7 @@ export const register: Register = (on, options) => {
           }).then(() => true, () => false)
           if (isStored && !isFirst) continue
         }
-        add(block, commitReminder(markSkillName, current, skillAddResume))
+        add(block, commitReminder(markSkillName, current, skillAddResume, isFromAgent))
         if (current?.state !== 'busy') resumeReminded ??= block
       }
       // The nudge comes with a commit reminder too, since only it says how many tokens the context holds. The reminder
@@ -206,8 +209,8 @@ export const register: Register = (on, options) => {
           return true
         }).then(() => true, () => false)
         const last = results[results.length - 1]
-        if (isStored && isFirst && resumeReminded) add(resumeReminded, sizeLine(tokens))
-        else if (isStored && isFirst && last) add(last, sizeNudge(tokens, markSkillName, skillResumeCall))
+        if (isStored && isFirst && resumeReminded) add(resumeReminded, sizeLine(tokens, isFromAgent))
+        else if (isStored && isFirst && last) add(last, sizeNudge(tokens, markSkillName, skillResumeCall, isFromAgent))
       }
     } catch {
       return next(e)
@@ -249,9 +252,10 @@ export const register: Register = (on, options) => {
     const parsed = parseMarkArgs(e.text)
     if (!parsed) return { text: 'The mark was not set: the first line of the arguments must be `boundary` or `busy`.' }
     const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
-    const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, limits)).then(() => true, () => false)
+    const isFromAgent = parsed.state === 'boundary' ? await read($, fromAgent).catch(() => false) : false
+    const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, limits, isFromAgent)).then(() => true, () => false)
     if (!isStored) return { text: 'The mark was not set: the plugin could not store it.' }
-    return { text: markResult(parsed, tokens, limits) }
+    return { text: markResult(parsed, tokens, limits, isFromAgent) }
   })
 
   on('turn.complete', async ($, e, next) => {
