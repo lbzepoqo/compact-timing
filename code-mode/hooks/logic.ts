@@ -562,12 +562,28 @@ export const userRequest = (prompt: string): string | null => {
  * after its last `User message:` line, so that part is the request. A message another agent sends to a delegated thread
  * stays a request: it is that thread's task, and its first line already says who sent it.
  */
-// T3 Code's own wording, to a task id or link, so a request the user types that starts the same way stays a request:
-// a delegated task's result, end or question; a watched pull request's update, merge or close; a background task's
-// end; the user's answer to a request to link a machine. After a restart it sends the last two on their own, or the note before the second, with any attachments the
-// cut-short turn missed; they continue the request before them.
-const hostNotice =
-  /^(?:Delegated tasks? node:delegated-task:\S|(?:Update on pull request|Pull request) #\d+ \(https:\/\/\S+\)(?:, which | was merged into | was closed without merging)|Background task completed\.$|The user (?:linked .+ with \S+ access\. Pass environmentId \S+ to act there\.$|declined to link .+\.$)|Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$|\n\n\[Attached | Your last turn was cut short, ))/
+// T3 Code's own wording, to a task id or link and the words after it, so a request the user types that starts the same
+// way stays a request: a delegated task's result, end or question; a watched pull request's update, merge, close or
+// end; a background task's end; the outcome of a request to link a machine. After a restart it sends the last two on
+// their own, or the note before the second, with any attachments the cut-short turn missed; they continue the request
+// before them.
+const taskId = String.raw`node:delegated-task:\S+`
+const pullRequest = String.raw`#\d+ \(https?:\/\/\S+\)`
+const hostNotice = new RegExp(
+  `^(?:${[
+    String.raw`Delegated task ${taskId}(?: \([\s\S]*?\))?(?: in child thread \S+)?(?: reached a terminal state| \[[a-z_]+\])(?::\n|\. Use task_status )`,
+    String.raw`Delegated task ${taskId} (?:asked a question and is still working\.|is blocked on a question and cannot continue)`,
+    String.raw`Delegated tasks ${taskId}(?:, ${taskId})* reached terminal states\.`,
+    String.raw`(?:Update on pull request|Pull request) ${pullRequest}(?:, which | was merged into | was closed without merging)`,
+    String.raw`T3 Code stopped watching pull request ${pullRequest} because `,
+    String.raw`Background task completed\.$`,
+    String.raw`The user linked [\s\S]+ with \S+ access\. Pass environmentId \S+ to act there\.$`,
+    String.raw`The user declined to link .+\.$`,
+    String.raw`Linking .+ failed: [\s\S]*\. Call t3_environment_link again if the user still wants it\.$`,
+    String.raw`Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.`,
+    String.raw`Continue where you left off\.(?:$|\n\n\[Attached | Your last turn was cut short, )`,
+  ].join('|')})`,
+)
 /**
  * What T3 Code puts before a message as context, then a `User message:` line and the message: a context handoff (one
  * heading per record, or one short heading for all), a side chat's framing, and its notes on background work a restart
@@ -597,11 +613,14 @@ const sentAt = (text: string): number => {
   return agentAt >= 0 ? agentAt : text.lastIndexOf(sentMessage)
 }
 
-/** T3 Code starts the whole prompt so when Claude's effort is ultrathink, and drops it the same way. */
+/** T3 Code starts the message so when Claude's effort is ultrathink, and drops it the same way. */
 const effortPrefix = /^Ultrathink:\s*/i
+/** Before that, the context of each MCP app open in the thread, one block each, which the user did not type. */
+const appContext = /^(?:<external_([\w.-]+)(?: updated_at="[^"]*")?>[\s\S]*?<\/external_\1>\s*)+/
 
-/** A prompt as T3 Code assembled it: one kind of line break, trimmed, without the effort prefix. */
-const hostPrompt = (prompt: string): string => prompt.replace(/\r\n?/g, '\n').trim().replace(effortPrefix, '')
+/** A prompt as T3 Code assembled it: one kind of line break, trimmed, without MCP apps' context or the effort prefix. */
+const hostPrompt = (prompt: string): string =>
+  prompt.replace(/\r\n?/g, '\n').trim().replace(appContext, '').replace(effortPrefix, '')
 
 /**
  * A prompt split into the request the user typed and the message the host sent, each as the record keeps it or null.

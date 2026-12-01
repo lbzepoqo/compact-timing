@@ -199,6 +199,11 @@ const hostNotices = [
   'Background task completed.',
   'The user linked "vps" with full-access access. Pass environmentId env-2 to act there.',
   'The user declined to link "vps".',
+  'The user linked my\nbox with full-access access. Pass environmentId env-2 to act there.',
+  'Linking https://vps.example:3773 failed: the other environment refused\nit. Call t3_environment_link again if the user still wants it.',
+  'T3 Code stopped watching pull request #541 (https://github.com/example/repo/pull/541) because it failed to read it from the host 5 times in a row.',
+  'T3 Code stopped watching pull request #9 (http://forgejo.lan/o/r/pulls/9) because the T3 Code server cannot use the host: no token.',
+  'Update on pull request #9 (http://forgejo.lan/o/r/pulls/9), which T3 Code is watching for you:\n- checks passed.',
   'Continue where you left off.\n\n[Attached image "shot.png" is saved at: /home/user/.t3/attachments/shot.png]',
 ]
 
@@ -208,6 +213,20 @@ test("T3 Code's current notices leave the source as it was, and a message typed 
   for (const typed of ['Continue where you left off.', hostNotices[0] ?? '', fromAgentThread]) expect(requestSource(typed, false)).toBe('user')
   expect(requestSource('Background task completed. What next?')).toBe('user')
   expect(requestSource('The user declined to link the VPS. Why?\nCheck the logs.')).toBe('user')
+  // A task id the user typed, without the words T3 Code puts after it.
+  expect(requestSource('Delegated task node:delegated-task:x is stuck. Please take over.')).toBe('user')
+  expect(requestSource('Delegated task node:delegated-task:x (the review) looks done, merge it')).toBe('user')
+})
+
+test("an MCP app's context before the message is not part of it", () => {
+  const app = '<external_mcp_app_item_1 updated_at="2026-12-02T10:00:00Z">{"view":"chart"}\nUser message:\nx</external_mcp_app_item_1>'
+  const two = `${app}\n<external_mcp_app_item_2>{}</external_mcp_app_item_2>\n`
+  expect(requestSource(`${app}\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`${two}Ultrathink:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`${two}${hostNotices[0]}`)).toBe('host')
+  expect(requestSource(`${app}\nFix the parser`)).toBe('user')
+  // An unclosed block is not one T3 Code wrote.
+  expect(requestSource(`<external_mcp_app_x>${fromAgentThread}`)).toBe('user')
 })
 
 test("an agent's line counts only at the start or after T3 Code's context", () => {
