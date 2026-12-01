@@ -179,10 +179,40 @@ test('a request is from another agent only when T3 Code says so on its first lin
   expect(requestSource('Update on pull request #541 (https://github.com/example/repo/pull/541), which T3 Code is watching for you: checks failed.')).toBe('host')
   expect(requestSource('Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own.')).toBe('host')
   expect(requestSource('Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished.')).toBe('host')
-  expect(requestSource('')).toBe('host')
+  // A prompt of attachments only.
+  expect(requestSource('')).toBe('user')
   // A context handoff: the message after its last `User message:` line decides.
   expect(requestSource(`Context handoff (claude_code):\nearlier turns\nUser message:\n${fromAgentThread}`)).toBe('agent')
   expect(requestSource('Context handoff (claude_code):\nearlier turns\nUser message:\nFix the parser')).toBe('user')
+})
+
+// T3 Code's other shapes of a prompt, from its runtime: a linked environment, the effort prefix, the context it puts
+// before a message, and its notes after a restart.
+const linked = '[T3 Code: the agent in T3 thread "thread-1" on linked environment "env-2" sent this message, not the user.]\n\nRun the tests.'
+const restartNote = 'Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:\n- shell: bun test'
+const exitNote = restartNote.replace('the T3 server restarted', 'the agent runtime process exited')
+const resumed = 'Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running.'
+
+test("every shape of T3 Code's prompt is read for who sent the message in it", () => {
+  expect(requestSource(linked)).toBe('agent')
+  expect(requestSource(`Ultrathink:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`ultrathink: ${fromT3Tools}`)).toBe('agent')
+  expect(requestSource('Ultrathink:\nDelegated task node:delegated-task:command%3Amcp%3Aabc (Review PR #12) completed.')).toBe('host')
+  expect(requestSource('Ultrathink:\nFix the parser')).toBe('user')
+  // The headings of a merge-back and of many records, and a side chat's framing.
+  expect(requestSource(`Context handoff (merge_back / fork_delta_summary):\nMerge-back context.\n\nUser message:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`Context handoff (full_thread_summary, delta_context). 3 handoff records; detailed coverage references omitted.\n\nUser message:\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource('You are in a side chat beside the main thread. Answer the user.\n\nUser message:\nWhat is it doing?')).toBe('user')
+  // An agent's message that holds a `User message:` line of its own.
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\n\nUser message:\n${fromAgentThread}\nThe prompt read:\nUser message:\nFix it`)).toBe('agent')
+  // A restart note before a fresh message: the message decides, in both directions.
+  expect(requestSource(`${restartNote}\n\nUser message:\nFix the parser`)).toBe('user')
+  expect(requestSource(`${restartNote}\n\nUser message:\n${fromAgentThread}`)).toBe('agent')
+  // The notes on their own, or before T3 Code's own prompt to continue, inside a handoff or not.
+  expect(requestSource(exitNote)).toBe('host')
+  expect(requestSource(`${exitNote}\n\n${resumed}`)).toBe('host')
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\n\n${restartNote}\n\nUser message:\nContinue where you left off.`)).toBe('host')
+  expect(requestSource(`Context handoff (claude_code):\nearlier turns\n\nUser message:\n${resumed}`)).toBe('host')
 })
 
 test('a request from another agent never arms a resume, and every answer says to finish in this turn', () => {

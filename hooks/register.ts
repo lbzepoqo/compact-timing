@@ -225,7 +225,7 @@ export const register: Register = (on, options) => {
       if (isPointerMark && tokens !== undefined && tokens >= limits.boundaryTokens) {
         try {
           // Without a focus the advice needs no messages.
-          advice = pointerAdvice(parsed, parsed.focus ? await $.session.messages() : [], markTool, isAdaptive)
+          advice = pointerAdvice(parsed, parsed.focus ? await $.session.messages() : [], markTool, isAdaptive, isFromAgent)
         } catch {
           advice = []
         }

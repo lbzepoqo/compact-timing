@@ -452,6 +452,11 @@ test('the mark advice asks for a focus, a fuller focus, and names a last shell c
   expect(failed[0]).toContain('call again with `busy`')
   expect(pointerAdvice({ state: 'boundary', focus }, session.slice(0, 4), markTool)).toEqual([])
   expect(pointerAdvice({ state: 'boundary', focus }, [], markTool)).toEqual([])
+  // For a request from another agent `resume` is ignored, so the advice does not ask for it back.
+  const thinFromAgent = pointerAdvice({ state: 'boundary', focus: 'Next: deploy.', resume: true }, session.slice(0, 4), markTool, false, true)
+  expect(thinFromAgent[0]).toContain('`userSteps` as you gave them')
+  expect(thinFromAgent[0]).not.toContain('`resume`')
+  expect(pointerAdvice({ state: 'boundary', focus: 'Next: deploy.' }, session.slice(0, 4), markTool, true, true)[0]).not.toContain('`resume`')
 })
 
 test('a request keeps one kind of line break and is cut at 2,000 characters', () => {
@@ -514,6 +519,12 @@ test("a host's messages are split from the requests the user typed", () => {
   }
   expect(splitPrompt(handoff('work on those').replace(/\n/g, '\r\n')).request).toBe('work on those')
   expect(splitPrompt('   ')).toEqual({ request: null, host: null })
+  // A note T3 Code put before a message after a restart is the host's, and T3 Code's effort prefix is not typed.
+  const note = 'Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own:\n- shell: bun test'
+  expect(splitPrompt(`${note}\n\nUser message:\nFix the parser`)).toEqual({ request: 'Fix the parser', host: note })
+  expect(splitPrompt(note)).toEqual({ request: null, host: note })
+  expect(splitPrompt(`Ultrathink:\n${delegated}`)).toEqual({ request: null, host: delegated })
+  expect(splitPrompt('Ultrathink:\nFix the parser')).toEqual({ request: 'Fix the parser', host: null })
 })
 
 test("the requests part ends with the host's newest message, marked as not the user's", () => {
@@ -1521,6 +1532,21 @@ test('a request from another agent: a boundary with resume compacts at the end o
   expect(await markAnswer($, { state: 'boundary', focus: 'Next: step 5.', resume: true })).toContain('End your turn now')
   await endTurn($)
   expect(seen.prompts.at(-1)).toContain('mark you set with `resume`')
+})
+
+test('a request from another agent: the source comes back on a resume, and a host notice after it leaves it so', async ($, on) => {
+  const store = keptStore(on)
+  const seen = world(on, $)
+  await start($)
+  await prompt($, agentBrief)
+  await endTurn($)
+  store.restart()
+  await $.classic.SessionStart({ source: 'resume', transcript_path: transcript })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await prompt($, 'Continue where you left off. Your last turn was cut short, so a command it started may still be running.')
+  expect(await markAnswer($, { state: 'boundary', focus: 'Next: step 3.', resume: true })).toContain('without `resume`')
+  await endTurn($)
+  expect(seen.prompts.filter(text => text.includes('mark you set with `resume`'))).toEqual([])
 })
 
 test('a request from another agent: a resume armed before it arrived is not sent', async ($, on) => {

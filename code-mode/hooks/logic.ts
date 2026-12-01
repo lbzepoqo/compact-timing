@@ -562,24 +562,41 @@ export const userRequest = (prompt: string): string | null => {
  * after its last `User message:` line, so that part is the request. A message another agent sends to a delegated thread
  * stays a request: it is that thread's task, and its first line already says who sent it.
  */
-// T3 Code's own wording, to the link, so a request the user types that starts the same way stays a request.
-const hostNotice = /^(?:Delegated task node:delegated-task:\S+ \(|Update on pull request #\d+ \(https:\/\/\S+\), which )/
-const handoffStart = /^Context handoff \([a-z_]+\):\n/
+// T3 Code's own wording, to the link, so a request the user types that starts the same way stays a request. After a
+// restart it sends the last two on their own, or the note before the second; they continue the request before them.
+const hostNotice =
+  /^(?:Delegated task node:delegated-task:\S+ \(|Update on pull request #\d+ \(https:\/\/\S+\), which |Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Continue where you left off\.(?:$| Your last turn was cut short, ))/
+/**
+ * What T3 Code puts before a message as context, then a `User message:` line and the message: a context handoff (one
+ * heading per record, or one short heading for all), a side chat's framing, and its notes on background work a restart
+ * or a Stop cancelled.
+ */
+const contextStart =
+  /^(?:Context handoff \([a-z_]+(?: \/ [a-z_]+)?(?:, [a-z_]+)*\)(?::\n|\. \d+ handoff records; )|You are in a side chat beside the main thread\. |Note: (?:the T3 server restarted|the agent runtime process exited), and this background work was cancelled before it finished\.|Note: Stop on this thread also stopped these delegated tasks before they finished\.)/
 const handoffUserMessage = '\nUser message:\n'
+/** T3 Code starts the whole prompt so when Claude's effort is ultrathink, and drops it the same way. */
+const effortPrefix = /^Ultrathink:\s*/i
+
+/** A prompt as T3 Code assembled it: one kind of line break, trimmed, without the effort prefix. */
+const hostPrompt = (prompt: string): string => prompt.replace(/\r\n?/g, '\n').trim().replace(effortPrefix, '')
 
 /** A prompt split into the request the user typed and the message the host sent, each as the record keeps it or null. */
 export const splitPrompt = (prompt: string): { request: string | null; host: string | null } => {
-  const text = prompt.replace(/\r\n?/g, '\n').trim()
+  const text = hostPrompt(prompt)
+  if (contextStart.test(text)) {
+    // The trim took the line break after a `User message:` line with nothing typed after it (a prompt of attachments
+    // only), and without it the search would find an older message quoted in the handoff.
+    const untrimmed = `${text}\n`
+    const at = untrimmed.lastIndexOf(handoffUserMessage)
+    if (at >= 0) {
+      // The typed part is classified too, in case the host wrapped one of its own notices.
+      const typed = splitPrompt(untrimmed.slice(at + handoffUserMessage.length))
+      return { request: typed.request, host: typed.host ?? userRequest(text.slice(0, at)) }
+    }
+    return { request: null, host: userRequest(text) }
+  }
   if (hostNotice.test(text)) return { request: null, host: userRequest(text) }
-  if (!handoffStart.test(text)) return { request: userRequest(text), host: null }
-  // The trim took the line break after a `User message:` line with nothing typed after it (a prompt of attachments only),
-  // and without it the search would find an older message quoted in the handoff.
-  const untrimmed = `${text}\n`
-  const at = untrimmed.lastIndexOf(handoffUserMessage)
-  if (at < 0) return { request: null, host: userRequest(text) }
-  // The typed part is classified too, in case the host wrapped one of its own notices.
-  const typed = splitPrompt(untrimmed.slice(at + handoffUserMessage.length))
-  return { request: typed.request, host: typed.host ?? userRequest(text.slice(0, at)) }
+  return { request: userRequest(text), host: null }
 }
 
 /**
@@ -588,21 +605,24 @@ export const splitPrompt = (prompt: string): { request: string | null; host: str
  * as the task's result, and the agent's reply cuts off a turn the plugin resumed. All 9 resumes that failed in delegated
  * threads from 2026-11-21 to 2026-11-29 ended so, 10 to 30 seconds in.
  */
-const agentRequest = /^\[T3 Code: (?:the agent in T3 thread "[^"\n]*" sent this message, not the user\.\]|this message came through T3 Code's tools\b)/
-/** T3 Code's own notes after its server restarted: they continue whatever request came before. */
-const hostNote = /^(?:Note: the T3 server restarted, and this background work was cancelled before it finished\.|Continue where you left off\. Your last turn was cut short, )/
+const agentLine = String.raw`\[T3 Code: (?:the agent in T3 thread "[^"\n]*"(?: on linked environment "[^"\n]*")? sent this message, not the user\.\]|this message came through T3 Code's tools\b)`
+/**
+ * The line at the start of the prompt, or after any `User message:` line. The message after the last such line is not
+ * always the one sent, since an agent's message may hold a line that reads so. A handoff may also quote an earlier
+ * agent's message after one; then a request the user typed gets no resume, which costs less than a delegated task that
+ * stops early.
+ */
+const agentRequest = new RegExp(`^${agentLine}|${handoffUserMessage.replace(/\n/g, '\\n')}${agentLine}`)
 
 /**
  * Who a prompt that counts as a request came from: another agent, the user, or the host (a notice of T3 Code's own,
  * which leaves the answer for the request before it standing).
  */
 export const requestSource = (prompt: string): 'agent' | 'user' | 'host' => {
-  const text = prompt.replace(/\r\n?/g, '\n').trim()
-  if (hostNote.test(text)) return 'host'
-  // A context handoff ends with the message that was sent, which decides.
-  const { request } = splitPrompt(text)
-  if (request === null) return 'host'
-  return agentRequest.test(request) ? 'agent' : 'user'
+  if (agentRequest.test(hostPrompt(prompt))) return 'agent'
+  // Context ends with the message that was sent, which decides. A prompt with no text (attachments only) is the user's.
+  const { request, host } = splitPrompt(prompt)
+  return request === null && host !== null ? 'host' : 'user'
 }
 
 /** Said wherever the plugin would otherwise ask to end the turn, when the request came from another agent. */
@@ -1054,7 +1074,7 @@ export const unfinishedStep = (messages: readonly WorkMessage[], toolName: strin
  * as good as its focus, and nothing after the compaction can ask for a better one. A second call replaces the mark, so
  * the advice says to repeat the other inputs.
  */
-export const pointerAdvice = (current: Mark, messages: readonly WorkMessage[], toolName: string, isAdaptive = false): string[] => {
+export const pointerAdvice = (current: Mark, messages: readonly WorkMessage[], toolName: string, isAdaptive = false, isFromAgent = false): string[] => {
   if (current.state !== 'boundary') return []
   if (!current.focus)
     return [
@@ -1065,11 +1085,13 @@ export const pointerAdvice = (current: Mark, messages: readonly WorkMessage[], t
   const advice: string[] = []
   // Adaptive pointer mode makes a summary for a failure that printed why, as `summaryReason` does.
   const summarizedFailure = isAdaptive ? lastFailedShell(messages, toolName, true) : null
-  const fuller = `call again before you end the turn with a focus that covers the goal, what is done, the next step, open decisions and what you ruled out, and \`resume\` and \`userSteps\` as you gave them: a new call replaces the mark.`
+  // `resume` is ignored for a request from another agent, so the advice does not ask for it again.
+  const given = isFromAgent ? '`userSteps`' : '`resume` and `userSteps`'
+  const fuller = `call again before you end the turn with a focus that covers the goal, what is done, the next step, open decisions and what you ruled out, and ${given} as you gave them: a new call replaces the mark.`
   if (current.focus.length < minFocus)
     advice.push(
       !isAdaptive
-        ? `Pointer mode: the focus is ${current.focus.length} characters, and it is all the next context gets from you about the goal, what is done, the next step, open decisions and what you ruled out. If it leaves one of those out, call again before you end the turn, with a fuller focus and \`resume\` and \`userSteps\` as you gave them: a new call replaces the mark.`
+        ? `Pointer mode: the focus is ${current.focus.length} characters, and it is all the next context gets from you about the goal, what is done, the next step, open decisions and what you ruled out. If it leaves one of those out, call again before you end the turn, with a fuller focus and ${given} as you gave them: a new call replaces the mark.`
         : summarizedFailure === null
           ? `Pointer mode: the focus is ${current.focus.length} characters, so the plugin will make a summary and add the pointer's parts after it. For a pointer alone, ${fuller}`
           : `Pointer mode: the focus is ${current.focus.length} characters. If it leaves something out, ${fuller}`,
