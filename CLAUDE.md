@@ -10,7 +10,8 @@ gh release create v<version> --target <bump commit> --title "<version> (Code Mod
 
 Installs don't read tags or releases: Claude Code takes the default branch and compares `version`. The release is the
 changelog. Then update the installed copies: `claude plugin marketplace update lbzepoqo` and
-`claude plugin update compact-timing@lbzepoqo`.
+`claude plugin update compact-timing@lbzepoqo`. A Claude Code that loads the plugin from this checkout (listed as
+`compact-timing@inline` in `claude plugin list`) has nothing to update; its next session runs the new code.
 
 # Testing
 
