@@ -201,8 +201,14 @@ const hostNotices = [
   'The user declined to link "vps".',
   'The user linked my\nbox with full-access access. Pass environmentId env-2 to act there.',
   'Linking https://vps.example:3773 failed: the other environment refused\nit. Call t3_environment_link again if the user still wants it.',
-  'T3 Code stopped watching pull request #541 (https://github.com/example/repo/pull/541) because it failed to read it from the host 5 times in a row.',
-  'T3 Code stopped watching pull request #9 (http://forgejo.lan/o/r/pulls/9) because the T3 Code server cannot use the host: no token.',
+  'T3 Code stopped watching pull request #541 (https://github.com/example/repo/pull/541) because it failed to read it from the host 5 times in a row. Check it yourself, and call watch_pull_request only if it is still open.',
+  'T3 Code stopped watching pull request #9 (http://forgejo.lan/o/r/pulls/9) because the T3 Code server cannot use the host: no token. Fix that on the server, then call watch_pull_request only if it is still open.',
+  'Update on pull request #9 (HTTPS://github.com/o/r/pull/9), which T3 Code is watching for you:\n- checks passed.',
+  'The user declined to link https://staging.\nexample.',
+  'The user declined to link a machine.',
+  'The user declined to link my vps.',
+  'Linking my vps failed: refused. Call t3_environment_link again if the user still wants it.',
+  'Linking https://staging.\nexample failed: the other environment refused. Call t3_environment_link again if the user still wants it.',
   'Update on pull request #9 (http://forgejo.lan/o/r/pulls/9), which T3 Code is watching for you:\n- checks passed.',
   'Continue where you left off.\n\n[Attached image "shot.png" is saved at: /home/user/.t3/attachments/shot.png]',
 ]
@@ -213,6 +219,7 @@ test("T3 Code's current notices leave the source as it was, and a message typed 
   for (const typed of ['Continue where you left off.', hostNotices[0] ?? '', fromAgentThread]) expect(requestSource(typed, false)).toBe('user')
   expect(requestSource('Background task completed. What next?')).toBe('user')
   expect(requestSource('The user declined to link the VPS. Why?\nCheck the logs.')).toBe('user')
+  expect(requestSource('T3 Code stopped watching pull request #9 (https://github.com/o/r/pull/9) because the branch changed. Restart the watch.')).toBe('user')
   // A task id the user typed, without the words T3 Code puts after it.
   expect(requestSource('Delegated task node:delegated-task:x is stuck. Please take over.')).toBe('user')
   expect(requestSource('Delegated task node:delegated-task:x (the review) looks done, merge it')).toBe('user')
@@ -225,6 +232,11 @@ test("an MCP app's context before the message is not part of it", () => {
   expect(requestSource(`${two}Ultrathink:\n${fromAgentThread}`)).toBe('agent')
   expect(requestSource(`${two}${hostNotices[0]}`)).toBe('host')
   expect(requestSource(`${app}\nFix the parser`)).toBe('user')
+  // The app's text can hold its block's closing tag, which T3 Code leaves as it is.
+  const tagInside = '<external_mcp_app_1>alpha </external_mcp_app_1> beta</external_mcp_app_1>'
+  expect(requestSource(`${tagInside}\n${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`${tagInside}\n<external_mcp_app_2>{}</external_mcp_app_2>\nUltrathink: ${fromAgentThread}`)).toBe('agent')
+  expect(requestSource(`${tagInside}\n${hostNotices[0]}`)).toBe('host')
   // An unclosed block is not one T3 Code wrote.
   expect(requestSource(`<external_mcp_app_x>${fromAgentThread}`)).toBe('user')
 })

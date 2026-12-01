@@ -529,6 +529,8 @@ test("a host's messages are split from the requests the user typed", () => {
   expect(mergeBack).toEqual({ request: linkedBrief, host: 'Context handoff (merge_back / fork_delta_summary):\nMerge-back context.' })
   // An MCP app's context is not typed.
   expect(splitPrompt('<external_mcp_app_1>{"a":1}</external_mcp_app_1>\nFix the parser')).toEqual({ request: 'Fix the parser', host: null })
+  // Only an MCP app's block: a message the user starts with a tag of their own keeps it.
+  expect(splitPrompt('<external_example>Compare the parser input</external_example>\nFix it')).toEqual({ request: '<external_example>Compare the parser input</external_example>\nFix it', host: null })
   // A message typed in Claude Code is a request, even in the host's words.
   expect(splitPrompt(delegated, false)).toEqual({ request: delegated, host: null })
   expect(splitPrompt(`Ultrathink:\n${delegated}`)).toEqual({ request: null, host: delegated })
