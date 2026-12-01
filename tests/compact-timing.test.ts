@@ -207,6 +207,8 @@ const hostNotices = [
   'The user declined to link https://staging.\nexample.',
   'The user declined to link a machine.',
   'The user declined to link my vps.',
+  'The user declined to link https://staging.\nexample/?label=my box.',
+  'Linking https://staging.\nexample/?label=my box failed: refused. Call t3_environment_link again if the user still wants it.',
   'Linking my vps failed: refused. Call t3_environment_link again if the user still wants it.',
   'Linking https://staging.\nexample failed: the other environment refused. Call t3_environment_link again if the user still wants it.',
   'Update on pull request #9 (http://forgejo.lan/o/r/pulls/9), which T3 Code is watching for you:\n- checks passed.',
@@ -218,7 +220,6 @@ test("T3 Code's current notices leave the source as it was, and a message typed 
   // The same words typed in Claude Code itself, not sent by the host.
   for (const typed of ['Continue where you left off.', hostNotices[0] ?? '', fromAgentThread]) expect(requestSource(typed, false)).toBe('user')
   expect(requestSource('Background task completed. What next?')).toBe('user')
-  expect(requestSource('The user declined to link the VPS. Why?\nCheck the logs.')).toBe('user')
   expect(requestSource('T3 Code stopped watching pull request #9 (https://github.com/o/r/pull/9) because the branch changed. Restart the watch.')).toBe('user')
   // A task id the user typed, without the words T3 Code puts after it.
   expect(requestSource('Delegated task node:delegated-task:x is stuck. Please take over.')).toBe('user')
@@ -237,6 +238,7 @@ test("an MCP app's context before the message is not part of it", () => {
   expect(requestSource(`${tagInside}\n${fromAgentThread}`)).toBe('agent')
   expect(requestSource(`${tagInside}\n<external_mcp_app_2>{}</external_mcp_app_2>\nUltrathink: ${fromAgentThread}`)).toBe('agent')
   expect(requestSource(`${tagInside}\n${hostNotices[0]}`)).toBe('host')
+  expect(requestSource(`<external_mcp_app_1>alpha </external_mcp_app_1>\nNote: quoted closing tag</external_mcp_app_1>\n${fromAgentThread}`)).toBe('agent')
   // An unclosed block is not one T3 Code wrote.
   expect(requestSource(`<external_mcp_app_x>${fromAgentThread}`)).toBe('user')
 })

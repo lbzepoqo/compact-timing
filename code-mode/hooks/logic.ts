@@ -570,8 +570,8 @@ export const userRequest = (prompt: string): string | null => {
 const taskId = String.raw`node:delegated-task:\S+`
 // T3 Code prints a pull request's address as it was given, so the scheme can be in capitals.
 const pullRequest = String.raw`#\d+ \([Hh][Tt][Tt][Pp][Ss]?:\/\/\S+\)`
-// What a request to link a machine names: its address or id as given, on one line or, without spaces, over several.
-const linkTarget = String.raw`(?:.+|[^ ]+)`
+// What a request to link a machine names: its address or id as given, which can hold spaces and line breaks.
+const linkTarget = String.raw`[\s\S]+?`
 const hostNotice = new RegExp(
   `^(?:${[
     String.raw`Delegated task ${taskId}(?: \([\s\S]*?\))?(?: in child thread \S+)?(?: reached a terminal state| \[[a-z_]+\])(?::\n|\. Use task_status )`,
@@ -623,7 +623,7 @@ const effortPrefix = /^Ultrathink:\s*/i
 const appBlock = /<external_(mcp_app_[\w.-]+)(?: updated_at="[^"]*")?>/y
 /** The start of what T3 Code sends after that context: another block, or a message, notice or context of its own. */
 const hostTextFollows = new RegExp(
-  String.raw`\s*(?:Ultrathink:\s*)?(?:<external_mcp_app_|\[T3 Code: |Context handoff \(|You are in a side chat |Note: |Delegated tasks? node:|Update on pull request #|Pull request #|T3 Code stopped watching |Background task completed\.|The user (?:linked|declined) |Linking |Continue where you left off\.)`,
+  String.raw`\s*(?:Ultrathink:\s*)?(?:<external_mcp_app_|\[T3 Code: |Context handoff \(|You are in a side chat |Note: (?:the T3 server restarted|the agent runtime process exited|Stop on this thread)|Delegated tasks? node:|Update on pull request #|Pull request #|T3 Code stopped watching |Background task completed\.|The user (?:linked|declined) |Linking |Continue where you left off\.)`,
   'y',
 )
 const spaces = /\s*/y
