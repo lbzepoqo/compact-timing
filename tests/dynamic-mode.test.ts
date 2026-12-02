@@ -9,6 +9,7 @@ import {
   effectiveThresholds,
   emptyDynamicState,
   extractStretchKeywords,
+  forkJudgeSchema,
   hasToolResultBloat,
   isDryRunCommit,
   isReadOnlyShellCommand,
@@ -18,11 +19,13 @@ import {
   parseTopicShiftVerdict,
   readCacheStatus,
   restoredDynamicState,
+  runForkHandoff,
   safeSplitIndex,
   shouldIdlePreCompact,
   shouldRunTurnJudge,
   shouldSynthesizeForkFocus,
   topicShiftCandidate,
+  topicShiftSchema,
   type CacheStatus,
   type DynamicState,
 } from '../hooks/register'
@@ -1211,4 +1214,25 @@ test('regression (verification round): Bash commit paused before usage lookup ne
   await commitPromise
   await finishTurn($)
   expect(seen.compacted).toBe(0)
+})
+
+test('sidecar JSON schemas omit unsupported structured-output range constraints', async ($, on) => {
+  const unsupported = new Set(['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength'])
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== 'object') return
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      expect(unsupported.has(k)).toBe(false)
+      visit(v)
+    }
+  }
+  visit(topicShiftSchema)
+  visit(forkJudgeSchema)
+  let capturedHandoffSchema: unknown
+  on('model.complete', (_, e) => {
+    capturedHandoffSchema = e.schema
+    return { isAnswered: true, text: '{"focus":"done","userSteps":""}' } as never
+  })
+  await runForkHandoff($, { state: 'boundary', focus: 'f', resume: false }, [msg('user', 'hi'), msg('assistant', 'ok')])
+  expect(capturedHandoffSchema).toBeDefined()
+  visit(capturedHandoffSchema)
 })

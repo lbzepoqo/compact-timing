@@ -314,7 +314,8 @@ export const forkJudgeSchema: Record<string, unknown> = {
   type: 'object',
   properties: {
     state: { type: 'string', enum: ['task_done', 'milestone_saved', 'mid_debugging', 'active_work', 'waiting_external'] },
-    keepFromLastUserTurns: { type: 'integer', minimum: 0, maximum: 5 },
+    // Anthropic structured outputs rejects `minimum`/`maximum` on integers (HTTP 400); `parseForkJudgeVerdict` clamps 0..5.
+    keepFromLastUserTurns: { type: 'integer' },
     focus: { type: 'string' },
     userSteps: { type: 'string' },
   },
