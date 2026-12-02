@@ -276,7 +276,7 @@ export const isQuietCommit = (command: string) => quietCommitPattern.test(comman
  * echo, a dry run) or hides its failure behind a pipe prints none, and neither does a quiet one (`-q`), which pointer
  * mode finds in HEAD's reflog (`isCommitLogged`).
  */
-const committedLine = /^\[[^\]\n]+ [0-9a-f]{7,40}\] /m
+const committedLine = /^\[[^\]\n]+ [0-9a-f]{7,64}\] /m
 
 /** Whether a shell result already holds git's commit line, so pointer mode needs no reflog read to recognize it. */
 export const hasCommittedLine = (text: string | undefined): boolean => text !== undefined && committedLine.test(text)
@@ -460,7 +460,7 @@ const isSilent = (text: string) => text.trim() === '' || noOutput.test(text.trim
  * Whether a failed call's result says more than its exit code. A search that matched nothing, `test -f` or
  * `git diff --quiet` fails with no text; a test run or a build that failed prints why.
  */
-const hasErrorText = (text: string) => !isSilent(text.trim().replace(/^Exit code -?\d+\s*/, ''))
+export const hasErrorText = (text: string) => !isSilent(text.trim().replace(/^Exit code -?\d+\s*/, ''))
 
 // On Windows the model commits through either shell.
 export const shellTools = ['Bash', 'PowerShell']
@@ -1596,7 +1596,7 @@ export async function promptWithNote(
   limits: Limits,
   isContextNoteOn: boolean,
   markName: string,
-  onUserRequest?: () => Promise<void>,
+  onUserRequest?: () => Promise<string | null | void>,
 ): Promise<Awaited<ReturnType<Hook<'prompt.submit'>>>> {
   const isUserRequest = isUserPrompt(event)
   // Read first: the count is kept with the conversation, and most requests find it at 0 already.
@@ -1608,21 +1608,23 @@ export async function promptWithNote(
     const isFromAgent = source === 'agent'
     if ((await cells.fromAgent.read().catch(() => !isFromAgent)) !== isFromAgent) await cells.fromAgent.update(() => isFromAgent).catch(() => undefined)
   }
-  if (isUserRequest && onUserRequest) await onUserRequest().catch(() => undefined)
-  if (!isContextNoteOn || !isUserRequest) return next(event)
+  const extraContext = isUserRequest && onUserRequest ? await onUserRequest().catch(() => null) : null
+  const extra = typeof extraContext === 'string' && extraContext !== '' ? [extraContext] : []
+  if (!isContextNoteOn || !isUserRequest) return next(extra.length ? { ...event, context: [...(event.context ?? []), ...extra] } : event)
   const [previous, tokens] = await Promise.all([
     cells.noted.read().catch(() => undefined),
     $.session.usage().then(usage => usage.context.tokens).catch(() => undefined),
   ])
-  if (previous === undefined) return next(event)
+  if (previous === undefined) return next(extra.length ? { ...event, context: [...(event.context ?? []), ...extra] } : event)
   const decision = contextNoteDue(tokens, previous, limits)
   if (decision.noted !== previous) {
     const isStored = await cells.noted.update(() => decision.noted).then(() => true, () => false)
     // A note whose flag was not stored would come again with every prompt.
-    if (!isStored) return next(event)
+    if (!isStored) return next(extra.length ? { ...event, context: [...(event.context ?? []), ...extra] } : event)
   }
-  if (!decision.due || tokens === undefined) return next(event)
-  return next({ ...event, context: [...(event.context ?? []), contextNote(tokens, markName)] })
+  const notes = [...extra, ...(decision.due && tokens !== undefined ? [contextNote(tokens, markName)] : [])]
+  if (notes.length === 0) return next(event)
+  return next({ ...event, context: [...(event.context ?? []), ...notes] })
 }
 
 /** Marks only the plugin's own `/compact`, while it runs, so a `/compact` the user queued is not taken for it. */

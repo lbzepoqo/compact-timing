@@ -6,6 +6,7 @@ import {
   addRequest,
   armedMark,
   commitReminder,
+  commitSubjects,
   commitsText,
   compactAtTurnEnd,
   contextNote,
@@ -14,11 +15,13 @@ import {
   fitCommitCalls,
   handoffText,
   hasCommittedLine,
+  hasErrorText,
   isCommitCall,
   isCommitFound,
   isCommitLogged,
   isGitAnswer,
   isRemindableCommit,
+  isUserPrompt,
   lastReply,
   limitOption,
   markInstructions,
@@ -29,12 +32,14 @@ import {
   pointerAdvice,
   pointerText,
   promptWithNote,
+  reflogTimeout,
   report,
   requestsText,
   restoredValue,
   ruleText,
   runGit,
   settleCompaction,
+  shellTools,
   shouldNudge,
   shouldRemind,
   sizeLine,
@@ -47,9 +52,35 @@ import {
   writtenPath,
 } from '../code-mode/hooks/logic'
 import type { Holds, Limits, Mark, OwnCompact, PointerOutcome, PointerParts, PointerStep, Same, SessionRecord, TurnCells } from '../code-mode/hooks/logic'
+import {
+  applyPartialCompaction,
+  armIdleCacheTimer,
+  cancelIdleCacheTimer,
+  captureDynamicEventOrder,
+  clearDynamicCommitHashes,
+  compactDynamicAtTurnEnd,
+  consumeDynamicReflogCommit,
+  dynamicReflogArguments,
+  emptyDynamicState,
+  extractCommittedHash,
+  isAgentOrigin,
+  isDryRunCommit,
+  markDynamicCommitHashConsumed,
+  onDynamicBusyMarked,
+  onDynamicCompactionSettled,
+  onDynamicPromptSubmit,
+  onDynamicTurnStart,
+  readDynamicCompactContext,
+  readUsageWithBreakdown,
+  recordShellOutcome,
+  restoredDynamicState,
+  thresholdsFromUsage,
+} from '../code-mode/hooks/dynamic'
+import type { DynamicCells, DynamicConfig, DynamicState, PendingPartial } from '../code-mode/hooks/dynamic'
 
 // The tests and older imports read the logic from here.
 export * from '../code-mode/hooks/logic'
+export * from '../code-mode/hooks/dynamic'
 
 // The last mark the model set in this session. Values are held per session, so sessions do not see
 // each other's marks. `mark`, `noted`, `nudged`, `resumes`, `fromAgent`, `sessionRecord` and `commitCalls` are kept with the
@@ -74,6 +105,10 @@ const sessionRecord = atom({ plugin: 'compact-timing', key: 'sessionRecord' } as
 // Pointer mode: the ids of the main agent's shell calls that made a commit by HEAD's reflog (`isCommitLogged`), newest
 // last, so the work digest finds a quiet commit. A `/clear` starts it over.
 const commitCalls = atom({ plugin: 'compact-timing', key: 'commitCalls' } as const, [] as string[])
+// Dynamic mode: kept with the conversation (`lasts: "transcript"`).
+const dynamicState = atom({ plugin: 'compact-timing', key: 'dynamicState' } as const, emptyDynamicState)
+// Dynamic mode: pending partial compaction specification for one `/compact` run.
+const pendingPartial = atom({ plugin: 'compact-timing', key: 'pendingPartial' } as const, null as PendingPartial)
 
 // The atoms check that the logic's shapes fit the stored ones; this checks the other way, so neither can drift.
 type Stored = PluginState['compact-timing']
@@ -83,7 +118,9 @@ export type StoredShapesMatch = Holds<
     Same<Stored['ownCompact'], OwnCompact>,
     Same<Stored['pointer'], PointerParts | null>,
     Same<Stored['sessionRecord'], SessionRecord>,
-  ] extends [true, true, true, true]
+    Same<Stored['dynamicState'], DynamicState>,
+    Same<Stored['pendingPartial'], PendingPartial>,
+  ] extends [true, true, true, true, true, true]
     ? true
     : false
 >
@@ -97,6 +134,14 @@ function turnCells($: StateDollar): TurnCells {
     resumes: { read: () => read($, resumes), update: change => update($, resumes, change, { lasts: 'transcript' }) },
     fromAgent: { read: () => read($, fromAgent), update: change => update($, fromAgent, change, { lasts: 'transcript' }) },
     ownCompact: { read: () => read($, ownCompact), update: change => update($, ownCompact, change) },
+  }
+}
+
+/** Dynamic mode's values for the hooks shared with compact-timing-code-mode. */
+function dynCells($: StateDollar): DynamicCells {
+  return {
+    dyn: { read: () => read($, dynamicState), update: change => update($, dynamicState, change, { lasts: 'transcript' }) },
+    partial: { read: () => read($, pendingPartial), update: change => update($, pendingPartial, change) },
   }
 }
 
@@ -171,6 +216,14 @@ export const register: Register = (on, options) => {
   // On unless set to false: a thin focus or an unfinished step gets a summary with the pointer's parts after it. The
   // engine refuses a value that is not a boolean, by the userConfig type.
   const isAdaptive = isPointerMode && options.adaptivePointer !== false
+  const dynamicConfig: DynamicConfig = {
+    dynamicMode: options.dynamicMode === true,
+    sidecarJudge: options.dynamicMode === true && options.sidecarJudge !== false,
+    partialCompact: options.dynamicMode === true && options.partialCompact !== false,
+  }
+  let inTurn = false
+  let pendingPrompts = 0
+  const isBusyForIdle = () => inTurn || pendingPrompts > 0
 
   on('session.start', async ($, e, next) => {
     const registered = await $.tool.register({
@@ -182,6 +235,28 @@ export const register: Register = (on, options) => {
     markTool = registered.tool
     return next(e)
   })
+
+  if (dynamicConfig.dynamicMode) {
+    on('turn.start', async ($, e, next) => {
+      if (e.agentId === undefined) {
+        inTurn = true
+        await onDynamicTurnStart($, dynCells($))
+      }
+      return next(e)
+    })
+    on('session.measure', { changed: 'promptCache' }, async ($, e, next) => {
+      if (!isBusyForIdle())
+        await armIdleCacheTimer($, turnCells($), dynCells($), 'compact-timing', limits, dynamicConfig, isBusyForIdle, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+      return next(e)
+    })
+    on('session.end', async ($, e, next) => {
+      inTurn = false
+      pendingPrompts = 0
+      await cancelIdleCacheTimer($, true)
+      await clearDynamicCommitHashes($)
+      return next(e)
+    })
+  }
 
   if (isPointerMode) {
     // Recorded on both: `/clear` starts a new transcript, and a plugin enabled mid-session first sees a prompt. Written
@@ -202,7 +277,11 @@ export const register: Register = (on, options) => {
   // Claude Code clears live state itself on `/clear` after `session.end` flushes the ending transcript, so `session.end`
   // must not overwrite kept values (which would erase the old conversation's mark and record if it is later resumed).
   on('state.set', { plugin: 'compact-timing' }, ($, e, next) =>
-    next(next.origin.plugin === 'engine' ? ({ ...e, value: restoredValue(e.key, e.value) } as typeof e) : e),
+    next(
+      next.origin.plugin === 'engine'
+        ? ({ ...e, value: e.key === 'dynamicState' ? restoredDynamicState(e.value) : restoredValue(e.key, e.value) } as typeof e)
+        : e,
+    ),
   ).catch((_$, e, next) =>
     next.called ? next(e) : next.origin.plugin === 'engine' ? { deny: 'compact-timing: could not check restored state' } : next(e),
   )
@@ -214,15 +293,29 @@ export const register: Register = (on, options) => {
       const parsed = parseMark(isPointerMode ? input : { ...input, userSteps: undefined })
       if (!parsed) return { result: 'The mark was not set: state must be `boundary` or `busy`.' }
       const isPointerMark = isPointerMode && parsed.state === 'boundary'
-      const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
+      const usage =
+        parsed.resume || parsed.state === 'boundary'
+          ? dynamicConfig.dynamicMode
+            ? await readUsageWithBreakdown($)
+            : await $.session.usage().catch(() => undefined)
+          : undefined
+      const tokens = usage?.context.tokens
+      const activeLimits: Limits = dynamicConfig.dynamicMode
+        ? (() => {
+            const t = thresholdsFromUsage(limits, usage)
+            return { boundaryTokens: t.warmBoundaryTokens, softTokens: t.nudgeTokens }
+          })()
+        : limits
       const isFromAgent = parsed.state === 'boundary' ? await read($, fromAgent).catch(() => false) : false
-      const stored = armedMark(parsed, tokens, limits, isFromAgent)
+      const busyEventAt = dynamicConfig.dynamicMode && parsed.state === 'busy' ? captureDynamicEventOrder() : undefined
+      const stored = armedMark(parsed, tokens, activeLimits, isFromAgent)
       const isStored = await turnCells($).mark.update(() => stored).then(() => true, () => false)
       if (!isStored) return { result: 'The mark was not set: the plugin could not store it.' }
+      if (dynamicConfig.dynamicMode && parsed.state === 'busy') await onDynamicBusyMarked($, dynCells($), busyEventAt)
       // Only when this mark can compact: below boundaryTokens, or at an unknown size, no pointer is made and the
       // advice would be noise. The mark is stored by now, so a failure here must not fail the call.
       let advice: string[] = []
-      if (isPointerMark && tokens !== undefined && tokens >= limits.boundaryTokens) {
+      if (isPointerMark && tokens !== undefined && tokens >= activeLimits.boundaryTokens) {
         try {
           // Without a focus the advice needs no messages.
           advice = pointerAdvice(parsed, parsed.focus ? await $.session.messages() : [], markTool, isAdaptive, isFromAgent)
@@ -230,44 +323,86 @@ export const register: Register = (on, options) => {
           advice = []
         }
       }
-      return { result: [markResult(parsed, tokens, limits, isFromAgent), ...advice].join('\n') }
+      return { result: [markResult(parsed, tokens, activeLimits, isFromAgent), ...advice].join('\n') }
     }
     const input = e as unknown as Record<string, unknown>
     const isCommitCommand = isCommitCall(e.tool, input)
+    const isShell = shellTools.includes(e.tool)
     // Taken before the hooks beneath and the permission prompt, so the window includes the wait for approval.
     const startedAt = Date.now()
     const result = await next(e)
-    if (e.agentId !== undefined || result.deny !== undefined || result.isError) return result
-    // Pointer mode: whether a commit command made a commit, for the work digest. When git already printed its commit
-    // line, record the call without spawning git (`isCommitFound`) so the digest still finds it even if the host clips
-    // the output later.
+    // Capture causal order synchronously right when the shell result arrives (BEFORE reflog/usage/mark awaits).
+    const shellEventAt = dynamicConfig.dynamicMode && isShell ? captureDynamicEventOrder() : undefined
+    if (e.agentId !== undefined || result.deny !== undefined) return result
+    const commandStr = String(input.command ?? '')
+    if (result.isError) {
+      if (dynamicConfig.dynamicMode && isShell && hasErrorText(result.text ?? '')) {
+        await recordShellOutcome($, dynCells($), { isConfirmedCommit: false, isFailureWithText: true, isSuccess: false, command: commandStr, eventAt: shellEventAt })
+      }
+      return result
+    }
+    const isDryRun = isDryRunCommit(commandStr)
+    const printedCommit = !isDryRun && hasCommittedLine(result.text)
+    if (dynamicConfig.dynamicMode && printedCommit) {
+      await markDynamicCommitHashConsumed($, extractCommittedHash(result.text))
+    }
+    // Pointer mode: whether a commit command actually committed (git commit line or HEAD/worktree reflog).
     const isCommitMade =
       isPointerMode &&
       isCommitCommand &&
       input.run_in_background !== true &&
-      (hasCommittedLine(result.text) || (await isCommitFound($, String(input.command), startedAt)))
-    if (isCommitMade)
+      (hasCommittedLine(result.text) || (await isCommitFound($, commandStr, startedAt)))
+    // Dynamic mode: never credit `--dry-run`, and deduplicate reflog commits by full commit hash (`%H`).
+    let isDynamicCommit = false
+    if (dynamicConfig.dynamicMode && isCommitCommand && input.run_in_background !== true && !isDryRun) {
+      if (printedCommit) {
+        isDynamicCommit = true
+      } else {
+        const dynReflog = await runGit($, dynamicReflogArguments, { timeoutMs: reflogTimeout })
+        const endedAt = Date.now()
+        const hasSubjects = commitSubjects(commandStr).length > 0
+        isDynamicCommit = await consumeDynamicReflogCommit($, dynReflog, startedAt, endedAt, commandStr, hasSubjects)
+      }
+    }
+    if (isPointerMode && isCommitMade)
       await keepCommitCalls($, previous => fitCommitCalls([...(Array.isArray(previous) ? previous : []), e.tool_use_id])).catch(() => undefined)
     if (isPointerMode) {
       const written = writtenPath(e.tool, input)
       if (written !== null) await keepRecord($, previous => addFile(previous, written)).catch(() => undefined)
     }
     const isNudged = await read($, nudged).catch(() => true)
-    if (!isCommitCommand && isNudged) return result
-    const [current, tokens, isFromAgent] = await Promise.all([
+    if (!isCommitCommand && isNudged && !(dynamicConfig.dynamicMode && isShell)) return result
+    const [current, usage, isFromAgent] = await Promise.all([
       read($, mark).catch(() => null),
-      $.session.usage().then(usage => usage.context.tokens).catch(() => undefined),
+      dynamicConfig.dynamicMode ? readUsageWithBreakdown($) : $.session.usage().catch(() => undefined),
       read($, fromAgent).catch(() => false),
     ])
-    // The reflog is read only in pointer mode, where it also catches a commit whose own output was sent away.
-    const isCommitting = isCommitMade || isRemindableCommit(e.tool, input, result.text, current)
+    const tokens = usage?.context.tokens
+    const activeLimits: Limits = dynamicConfig.dynamicMode
+      ? (() => {
+          const t = thresholdsFromUsage(limits, usage)
+          return { boundaryTokens: t.warmBoundaryTokens, softTokens: t.nudgeTokens }
+        })()
+      : limits
+    // The reflog is read in pointer mode and dynamic mode, catching commits whose own output was sent away.
+    const isCommitting = isCommitMade || isDynamicCommit || isRemindableCommit(e.tool, input, result.text, current)
+    if (dynamicConfig.dynamicMode && isShell) {
+      await recordShellOutcome($, dynCells($), {
+        isConfirmedCommit: isDynamicCommit,
+        isFailureWithText: false,
+        isSuccess: true,
+        command: commandStr,
+        tokens,
+        eventAt: shellEventAt,
+      })
+    }
     const context: string[] = []
-    const isReminded = isCommitting && shouldRemind(current, tokens, limits)
+    const isReminded = isCommitting && shouldRemind(current, tokens, activeLimits)
     if (isReminded) context.push(commitReminder(markTool, current, undefined, isFromAgent))
     // The nudge comes with a commit reminder too, since only it says how many tokens the context holds. The reminder
     // that names `resume` already says to set the mark now, so then only the size is added.
     const isResumeReminded = isReminded && current?.state !== 'busy'
-    if (tokens !== undefined && shouldNudge(current, tokens, isNudged, limits)) {
+    if (tokens !== undefined && shouldNudge(current, tokens, isNudged, activeLimits)) {
       // Decided inside the write: tool hooks of parallel calls run at the same time, and only one may send the nudge.
       let isFirst = false
       const isStored = await turnCells($).nudged.update(previous => {
@@ -282,22 +417,42 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
-    await compactAtTurnEnd($, turnCells($), 'compact-timing', limits, e.isAborted === true, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+    inTurn = false
+    if (dynamicConfig.dynamicMode) {
+      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), 'compact-timing', limits, e.isAborted === true, dynamicConfig, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+      await armIdleCacheTimer($, turnCells($), dynCells($), 'compact-timing', limits, dynamicConfig, isBusyForIdle, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+    } else {
+      await compactAtTurnEnd($, turnCells($), 'compact-timing', limits, e.isAborted === true, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+    }
     return result
   })
 
   // Pointer mode records each request the user typed, for the pointer to quote, and the newest message the host sent.
-  on('prompt.submit', ($, e, next) =>
-    promptWithNote($, e, next, turnCells($), limits, isContextNoteOn, markTool, async () => {
-      if (!isPointerMode) return
-      const { request, host } = splitPrompt(e.text, e.origin.kind === 'sdk')
-      if (request === null && host === null) return
-      await keepRecord($, previous => {
-        const withHost = host === null ? previous : addHostMessage(previous, host)
-        return request === null ? withHost : addRequest(withHost, request)
+  on('prompt.submit', async ($, e, next) => {
+    const blockIdle = dynamicConfig.dynamicMode && isUserPrompt(e)
+    // Capture causal order and block idle dispatch synchronously BEFORE any awaited lookup in `promptWithNote`.
+    const promptEventAt = blockIdle ? captureDynamicEventOrder() : undefined
+    if (blockIdle) pendingPrompts++
+    try {
+      if (blockIdle) await cancelIdleCacheTimer($)
+      return await promptWithNote($, e, next, turnCells($), limits, isContextNoteOn, markTool, async () => {
+        const { request, host } = splitPrompt(e.text, e.origin.kind === 'sdk')
+        if (isPointerMode && (request !== null || host !== null)) {
+          await keepRecord($, previous => {
+            const withHost = host === null ? previous : addHostMessage(previous, host)
+            return request === null ? withHost : addRequest(withHost, request)
+          })
+        }
+        if (dynamicConfig.dynamicMode && isUserPrompt(e) && request !== null) {
+          const fromAgentNow = await isAgentOrigin($, turnCells($))
+          return onDynamicPromptSubmit($, request, dynCells($), limits, dynamicConfig, fromAgentNow, promptEventAt)
+        }
+        return null
       })
-    }),
-  )
+    } finally {
+      if (blockIdle) pendingPrompts = Math.max(0, pendingPrompts - 1)
+    }
+  })
 
   on('command.run', async ($, e, next) => {
     await markOwnCompact(e, turnCells($).ownCompact, 'compact-timing')
@@ -305,6 +460,38 @@ export const register: Register = (on, options) => {
   })
 
   on('session.compact', async ($, e, next) => {
+    const cells = turnCells($)
+    let isOwnDynamic = false
+    // Dynamic mode: surgical partial compaction keeps post-boundary active messages verbatim via engine handles.
+    if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger === 'manual') {
+      const ctx = await readDynamicCompactContext($, cells, dynCells($))
+      isOwnDynamic = ctx.isOwn
+      if (ctx.mustSkipReason !== null) {
+        const skipped: SessionCompactResult = { skip: ctx.mustSkipReason }
+        await settleCompaction(e, skipped, cells, {})
+        return skipped
+      }
+      if (ctx.isOwn && ctx.spec) {
+        const [parts, commits] = isPointerMode
+          ? await Promise.all([read($, pointer).catch(() => null), read($, commitCalls).catch(() => [])])
+          : [null, []]
+        const committed = Array.isArray(commits) ? commits.filter(id => typeof id === 'string') : []
+        const partialResult = await applyPartialCompaction(e, next, cells, ctx.spec, {
+          markTool,
+          isPointerMode,
+          isAdaptive,
+          pointerParts: parts,
+          committedCallIds: committed,
+        })
+        if (partialResult !== null) {
+          if (partialResult.skip === undefined) {
+            const now = await $.clock.now().catch(() => Date.now())
+            await onDynamicCompactionSettled(dynCells($), { isPartial: true, preserveProtection: true, now })
+          }
+          return partialResult
+        }
+      }
+    }
     // Pointer mode answers only the plugin's own `/compact` at a boundary: `pending` and the parts stored for it. Every
     // other compaction (a typed `/compact`, Claude Code's own, a subagent's) goes on to the summarizer.
     let pointed: SessionCompactResult | null = null
@@ -325,7 +512,6 @@ export const register: Register = (on, options) => {
         else handoff = { reason, text: handoffText(parts, reason) }
       }
     }
-    const cells = turnCells($)
     const summarized = pointed ?? (await next(await markInstructions(e, cells.mark, markTool)))
     // A skipped summary gets nothing added. The handoff goes right after the summary, before any message the engine
     // kept, which keep their handles and stand as the engine has them.
@@ -337,6 +523,14 @@ export const register: Register = (on, options) => {
       pointerOutcome = { summaryReason: handoff.reason }
     }
     await settleCompaction(e, result, cells, pointerOutcome)
+    if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
+      const now = await $.clock.now().catch(() => Date.now())
+      await onDynamicCompactionSettled(dynCells($), {
+        isPartial: false,
+        preserveProtection: e.trigger === 'manual' && !isOwnDynamic,
+        now,
+      })
+    }
     return result
   })
 }

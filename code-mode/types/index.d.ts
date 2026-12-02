@@ -16,6 +16,22 @@ declare module 'claude-code' {
       script: { startedAt: number; reminded: boolean }
       // Calls that may run the mark skill, oldest first, with the subagent's id: the skill's hook has none of its own.
       markCalls: { agentId?: string; args?: string; id?: string; isScript?: true }[]
+      // Dynamic mode: kept with the conversation (`lasts: "transcript"`).
+      dynamicState: {
+        phase: 'idle' | 'working' | 'debugging' | 'waiting' | 'boundary'
+        recentFailure: boolean
+        lastSplit: { messageIndex: number; tokensAtSplit: number; kind: 'commit' | 'topic_shift' | 'judge' | 'mark'; summary: string; at: number; anchorText?: string } | null
+        stretchKeywords: string[]
+        pendingTopicShift: { relevance: 'unrelated' | 'summary_only' | 'recent_verbatim' | 'full_verbatim'; isNewTask: boolean; reason: string; at: number } | null
+        lastActivityAt: number
+        lastJudgeAt: number
+        lastJudgeTokens: number
+        turnsSinceCompact: number
+        commitInTurn: boolean
+        busySetAt?: number
+      }
+      // Dynamic mode: pending partial compaction specification for one `/compact` run.
+      pendingPartial: { splitMessageIndex?: number; keepLastUserTurns?: number; anchorText?: string; reason: string; tokens: number; skipOnMissingSplit?: boolean; forceSummary?: boolean } | null
     }
   }
 }

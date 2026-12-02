@@ -39,6 +39,24 @@
       "title": "Adaptive pointer",
       "description": "In pointer mode, when the mark has no focus, a focus under 200 characters, or the last shell command failed with error text and nothing committed after it, make a summary and add the pointer's parts after it (the focus, the user's requests, the open user steps, the files written, the uncommitted changes, the transcript path and the commits) instead of a pointer alone",
       "default": true
+    },
+    "dynamicMode": {
+      "type": "boolean",
+      "title": "Dynamic mode",
+      "description": "Adapt compaction thresholds to the model's compaction window, tool-output bloat and prompt-cache lifetime, auto-detect commit and debugging boundaries without requiring manual marks, pre-compact idle sessions before prompt-cache expiry, and keep active work verbatim via partial compaction",
+      "default": false
+    },
+    "sidecarJudge": {
+      "type": "boolean",
+      "title": "Sidecar judge",
+      "description": "In dynamic mode, run budgeted Haiku JSON classifications for topic shifts on prompt submit, non-commit boundaries at turn end, and timeout-bounded pointer handoff enrichment. Turn off for deterministic-only dynamic mode with zero extra model calls",
+      "default": true
+    },
+    "partialCompact": {
+      "type": "boolean",
+      "title": "Partial compaction",
+      "description": "In dynamic mode, surgically compact earlier finished tasks while keeping the active task's recent messages verbatim via their engine handles",
+      "default": true
     }
   }
 }

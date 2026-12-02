@@ -673,3 +673,363 @@ test("the row that carries the kept values passes the append hook unchanged", as
   const stored = (await $.session.append({ door: 'note', origin: { kind: 'engine' }, uuid: 'kept-1', message } as never)) as { message?: unknown }
   expect(stored.message).toEqual(message)
 })
+
+test('dynamic mode in Code Mode: tracks shell failures and commits via session.append and keeps active work verbatim on partial compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const seen = { installed: [] as { role: string; text: string; handle?: string }[][] }
+  const task1Messages = [
+    { role: 'user' as const, text: 'Task 1: refactor parser ' + 'a'.repeat(500), toolUses: [], handle: 'h0' },
+    { role: 'assistant' as const, text: 'Committed parser ' + 'b'.repeat(500), toolUses: [], handle: 'h1' },
+  ]
+  const messages = [
+    ...task1Messages,
+    { role: 'user' as const, text: 'Task 2: fix failing test', toolUses: [], handle: 'h2' },
+    { role: 'assistant' as const, text: 'Investigating assertion error', toolUses: [], handle: 'h3' },
+  ]
+  let currentMessages = task1Messages
+  on('session.id', () => ({ value: 'cm-dyn-1' }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('skill.prompt', (_, e) => ({ text: e.text }) as never)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-timing__${e.name}` } }) as never)
+  on('session.start', () => ({}) as never)
+  on('session.usage', () => ({
+    value: {
+      startedAt: Date.now(),
+      context: { tokens: 165_000, window: 1_000_000, percent: 17, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      rateLimits: [],
+    },
+  }) as never)
+  on('session.messages', () => ({ value: currentMessages }) as never)
+  on('session.append', (_, e, next) => next(e))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }) as never)
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', () => ({}) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer ?? '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context, origin: e.origin }) as never)
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') {
+      const res = await $.session.compact({ trigger: 'manual', instructions: e.args, messages: currentMessages } as never)
+      if (res && !('skip' in res && res.skip !== undefined) && Array.isArray(res.messages)) {
+        seen.installed.push(res.messages.map(m => ({ role: m.role, text: m.text, handle: m.handle })))
+      }
+      return { text: 'Compacted' } as never
+    }
+    return { text: '' } as never
+  })
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
+  if (!(await isCodeModeLoaded($))) return
+
+  // Commit in Task 1 records a clean split point at index 2, then Task 2 begins with a failing test.
+  await callRow($, [{ id: 'cm_c1', name: 'Bash', input: { command: 'git commit -m "Task 1"' } }])
+  await resultRow($, 'cm_c1', '[main abc1234] Task 1\n 1 file changed')
+  currentMessages = messages
+  await $.prompt.submit({ text: 'Task 2: fix failing test', wait: false, origin: { kind: 'composer' } } as never)
+  await callRow($, [{ id: 'cm_f1', name: 'Bash', input: { command: 'bun test' } }])
+  await $.session.append({
+    door: 'tool-result',
+    origin: { kind: 'engine' },
+    message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: 'cm_f1', content: 'Exit code 1\nAssertionError: boom', is_error: true }] },
+  } as never)
+  await endTurn($)
+  // At 165k with a rich earlier commit split and an active failure, Code Mode partial-trims Task 1 and keeps Task 2 verbatim!
+  expect(seen.installed).toHaveLength(1)
+  expect(seen.installed[0]?.[0]?.text).toContain('Compacted earlier work (2 messages; kept 2 recent messages verbatim)')
+  expect(seen.installed[0]?.slice(1).map(m => m.handle)).toEqual(['h2', 'h3'])
+})
+
+test('dynamic mode in Code Mode: quiet REPL commit under busy reads HEAD reflog and records confirmed commit boundary', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const seen = { installed: [] as { role: string; text: string }[][], reflogCalls: 0 }
+  on('session.id', () => ({ value: 'cm-dyn-busy-repl' }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('skill.prompt', (_, e) => ({ text: e.text }) as never)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-timing__${e.name}` } }) as never)
+  on('session.start', () => ({}) as never)
+  on('session.usage', () => ({
+    value: {
+      startedAt: Date.now(),
+      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      rateLimits: [],
+    },
+  }) as never)
+  const msgs = [
+    { role: 'user' as const, text: 'Task 1', toolUses: [], handle: 'h0' },
+    { role: 'assistant' as const, text: 'Done', toolUses: [], handle: 'h1' },
+  ]
+  on('session.messages', () => ({ value: msgs }) as never)
+  on('session.append', (_, e, next) => next(e))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv.includes('reflog')) {
+      seen.reflogCalls++
+      const nowSec = Math.floor(Date.now() / 1000)
+      return { value: { exitCode: 0, stdout: `HEAD@{${nowSec}}\tcommit: Fix bug\n`, stderr: '' } } as never
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer ?? '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context, origin: e.origin }) as never)
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') {
+      const res = await $.session.compact({ trigger: 'manual', instructions: e.args, messages: msgs } as never)
+      if (res && !('skip' in res && res.skip !== undefined) && Array.isArray(res.messages)) {
+        seen.installed.push(res.messages.map(m => ({ role: m.role, text: m.text })))
+      }
+      return { text: 'Compacted' } as never
+    }
+    return { text: '' } as never
+  })
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
+  if (!(await isCodeModeLoaded($))) return
+
+  // Set a busy mark first, then run a quiet commit from a REPL script.
+  expect((await $.skill.prompt({ skill: markSkill, text: skillText('busy\nworking on fix') } as never)).text).toContain('`busy`')
+  await callRow($, [
+    { id: 'toolu_repl_1', name: 'REPL', input: { code: 'git commit -qm "Fix bug"' } },
+    { id: 'repl_1', name: 'Bash', input: { command: 'git commit -qm "Fix bug"' } },
+  ])
+  await resultRow($, 'repl_1', '')
+  await endTurn($)
+  expect(seen.reflogCalls).toBe(1)
+  expect(seen.installed).toHaveLength(1)
+})
+
+test('dynamic mode in Code Mode: later git commit --dry-run never reuses an earlier REPL commit reflog entry to clear a newer busy mark', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const seen = { installed: [] as { role: string; text: string }[][] }
+  const msgs = [
+    { role: 'user' as const, text: 'Task 1', toolUses: [], handle: 'h0' },
+    { role: 'assistant' as const, text: 'Done', toolUses: [], handle: 'h1' },
+  ]
+  on('session.id', () => ({ value: 'cm-dyn-no-reuse' }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('skill.prompt', (_, e) => ({ text: e.text }) as never)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-timing__${e.name}` } }) as never)
+  on('session.start', () => ({}) as never)
+  on('session.usage', () => ({
+    value: {
+      startedAt: Date.now(),
+      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      rateLimits: [],
+    },
+  }) as never)
+  on('session.messages', () => ({ value: msgs }) as never)
+  on('session.append', (_, e, next) => next(e))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv.includes('reflog')) {
+      const nowSec = Math.floor(Date.now() / 1000)
+      return { value: { exitCode: 0, stdout: `HEAD@{${nowSec}}\tcommit: Real commit\n`, stderr: '' } } as never
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer ?? '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context, origin: e.origin }) as never)
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') {
+      const res = await $.session.compact({ trigger: 'manual', instructions: e.args, messages: msgs } as never)
+      if (res && !('skip' in res && res.skip !== undefined) && Array.isArray(res.messages)) {
+        seen.installed.push(res.messages.map(m => ({ role: m.role, text: m.text })))
+      }
+      return { text: 'Compacted' } as never
+    }
+    return { text: '' } as never
+  })
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
+  if (!(await isCodeModeLoaded($))) return
+
+  // Step 1: real quiet REPL commit runs, then model sets a fresh busy mark, then runs a dry-run in the same script window.
+  await callRow($, [
+    { id: 'toolu_repl_2', name: 'REPL', input: { code: 'git commit -qm "Real commit"; git commit --dry-run' } },
+    { id: 'repl_real', name: 'Bash', input: { command: 'git commit -qm "Real commit"' } },
+    { id: 'repl_dry', name: 'Bash', input: { command: 'git commit --dry-run' } },
+  ])
+  await resultRow($, 'repl_real', '')
+  expect((await $.skill.prompt({ skill: markSkill, text: skillText('busy\nactive work after commit') } as never)).text).toContain('`busy`')
+  await resultRow($, 'repl_dry', 'On branch main\nnothing to commit')
+  await endTurn($)
+  expect(seen.installed).toHaveLength(0)
+})
+
+test('dynamic mode in Code Mode: output-confirmed commit consumes hash against retry, while two same-second same-subject commits with distinct hashes (including SHA-256) both count', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const seen = { installed: [] as { role: string; text: string }[][] }
+  const msgs = [
+    { role: 'user' as const, text: 'Task 1', toolUses: [], handle: 'h0' },
+    { role: 'assistant' as const, text: 'Done', toolUses: [], handle: 'h1' },
+  ]
+  let reflogMode: 'first' | 'two-sha256' = 'first'
+  on('session.id', () => ({ value: 'cm-dyn-hash-dedup' }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('skill.prompt', (_, e) => ({ text: e.text }) as never)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-timing__${e.name}` } }) as never)
+  on('session.start', () => ({}) as never)
+  on('session.usage', () => ({
+    value: {
+      startedAt: Date.now(),
+      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      rateLimits: [],
+    },
+  }) as never)
+  on('session.messages', () => ({ value: msgs }) as never)
+  on('session.append', (_, e, next) => next(e))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv.includes('reflog')) {
+      // Compute timestamp at query time so wall-clock second rollover never flakes this test.
+      const nowSec = Math.floor(Date.now() / 1000)
+      const h1 = 'abc1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc'
+      const h2 = 'def5678901234abcdef5678901234abcdef5678901234abcdef5678901234def'
+      const stdout =
+        reflogMode === 'first'
+          ? `${h1}\tHEAD@{${nowSec}}\tcommit: Same subject\n`
+          : `${h2}\tHEAD@{${nowSec}}\tcommit: Same subject\n${h1}\tHEAD@{${nowSec}}\tcommit: Same subject\n`
+      return { value: { exitCode: 0, stdout, stderr: '' } } as never
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer ?? '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context, origin: e.origin }) as never)
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') {
+      const res = await $.session.compact({ trigger: 'manual', instructions: e.args, messages: msgs } as never)
+      if (res && !('skip' in res && res.skip !== undefined) && Array.isArray(res.messages)) {
+        seen.installed.push(res.messages.map(m => ({ role: m.role, text: m.text })))
+      }
+      return { text: 'Compacted' } as never
+    }
+    return { text: '' } as never
+  })
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
+  if (!(await isCodeModeLoaded($))) return
+
+  // Case 1: output-confirmed commit prints [main abc1234]; then busy is set; then a non-committing retry in the same second runs.
+  await callRow($, [
+    { id: 'toolu_r1', name: 'REPL', input: { code: 'git commit -m "Same subject"; git commit -qm "Same subject" || true' } },
+    { id: 'repl_out', name: 'Bash', input: { command: 'git commit -m "Same subject"' } },
+    { id: 'repl_retry', name: 'Bash', input: { command: 'git commit -qm "Same subject" || true' } },
+  ])
+  await resultRow($, 'repl_out', '[main abc1234] Same subject\n 1 file changed')
+  expect((await $.skill.prompt({ skill: markSkill, text: skillText('busy\nkeep busy') } as never)).text).toContain('`busy`')
+  await resultRow($, 'repl_retry', '')
+  await endTurn($)
+  expect(seen.installed).toHaveLength(0)
+
+  // Case 2: a genuinely NEW commit in the same second with the SAME subject has a distinct 64-char SHA-256 %H hash -> supersedes busy and compacts!
+  reflogMode = 'two-sha256'
+  await callRow($, [
+    { id: 'toolu_r2', name: 'REPL', input: { code: 'git commit -qm "Same subject"' } },
+    { id: 'repl_second', name: 'Bash', input: { command: 'git commit -qm "Same subject"' } },
+  ])
+  await resultRow($, 'repl_second', '')
+  await endTurn($)
+  expect(seen.installed).toHaveLength(1)
+})
+
+test('dynamic mode in Code Mode: REPL commit followed by busy inside same script preserves busy, and paused skill.prompt busy does not override a later commit', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const seen = { installed: [] as { role: string; text: string }[][] }
+  const msgs = [
+    { role: 'user' as const, text: 'Task 1', toolUses: [], handle: 'h0' },
+    { role: 'assistant' as const, text: 'Done', toolUses: [], handle: 'h1' },
+  ]
+  const skillGate: { hit?: () => void; release?: () => void } = {}
+  const skillPaused = new Promise<void>(r => {
+    skillGate.hit = r
+  })
+  let pauseNextSkill = false
+  on('session.id', () => ({ value: 'cm-dyn-repl-order' }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('skill.prompt', async (_, e) => {
+    if (pauseNextSkill) {
+      pauseNextSkill = false
+      skillGate.hit?.()
+      await new Promise<void>(r => {
+        skillGate.release = r
+      })
+    }
+    return { text: e.text } as never
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-timing__${e.name}` } }) as never)
+  on('session.start', () => ({}) as never)
+  on('session.usage', () => ({
+    value: {
+      startedAt: Date.now(),
+      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      rateLimits: [],
+    },
+  }) as never)
+  on('session.messages', () => ({ value: msgs }) as never)
+  on('session.append', (_, e, next) => next(e))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv.includes('reflog')) {
+      const nowSec = Math.floor(Date.now() / 1000)
+      return { value: { exitCode: 0, stdout: `1111111111111111111111111111111111111111\tHEAD@{${nowSec}}\tcommit: Step 1\n`, stderr: '' } } as never
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer ?? '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context, origin: e.origin }) as never)
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') {
+      const res = await $.session.compact({ trigger: 'manual', instructions: e.args, messages: msgs } as never)
+      if (res && !('skip' in res && res.skip !== undefined) && Array.isArray(res.messages)) {
+        seen.installed.push(res.messages.map(m => ({ role: m.role, text: m.text })))
+      }
+      return { text: 'Compacted' } as never
+    }
+    return { text: '' } as never
+  })
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
+  if (!(await isCodeModeLoaded($))) return
+
+  // Case A: REPL starts -> runs commit -> calls mark busy LIVE -> REPL finishes and appends repl_c1 then repl_skill.
+  // Because repl_c1 ran BEFORE mark busy in that script, busy MUST survive!
+  await callRow($, [{ id: 'toolu_repl_order', name: 'REPL', input: { code: 'git commit -qm "Step 1"; Skill("mark", "busy")' } }])
+  expect((await $.skill.prompt({ skill: markSkill, text: skillText('busy\nnow debugging') } as never)).text).toContain('`busy`')
+  await callRow($, [
+    { id: 'repl_c1', name: 'Bash', input: { command: 'git commit -qm "Step 1"' } },
+    { id: 'repl_s1', name: 'Skill', input: { skill: markSkill, args: 'busy\nnow debugging' } },
+  ])
+  await resultRow($, 'repl_c1', '')
+  await endTurn($)
+  expect(seen.installed).toHaveLength(0)
+
+  // Case B: REPL starts -> calls mark busy LIVE -> THEN runs a confirmed commit -> THEN passes invalid `busywork` -> commit still supersedes busy!
+  await callRow($, [{ id: 'toolu_repl_order_2', name: 'REPL', input: { code: 'Skill("mark", "busy"); git commit -m "Step 2"; Skill("mark", "busywork")' } }])
+  expect((await $.skill.prompt({ skill: markSkill, text: skillText('busy\nbefore commit') } as never)).text).toContain('`busy`')
+  await callRow($, [
+    { id: 'repl_s2', name: 'Skill', input: { skill: markSkill, args: 'busy\nbefore commit' } },
+    { id: 'repl_c2', name: 'Bash', input: { command: 'git commit -m "Step 2"' } },
+    { id: 'repl_s_invalid', name: 'Skill', input: { skill: markSkill, args: 'busywork' } },
+  ])
+  await resultRow($, 'repl_c2', '[main 3333333] Step 2\n 1 file changed')
+  await endTurn($)
+  expect(seen.installed).toHaveLength(1)
+
+  // Case C: skill.prompt(busy) starts and pauses inside next(e), while a later direct commit arrives -> commit supersedes busy!
+  pauseNextSkill = true
+  const busyPromise = $.skill.prompt({ skill: markSkill, text: skillText('busy\nolder busy') } as never)
+  await skillPaused
+  await callRow($, [{ id: 'direct_c2', name: 'Bash', input: { command: 'git commit -m "Later direct"' } }])
+  await resultRow($, 'direct_c2', '[main 2222222] Later direct\n 1 file changed')
+  skillGate.release?.()
+  await busyPromise
+  await endTurn($)
+  expect(seen.installed).toHaveLength(2)
+})

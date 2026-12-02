@@ -5,10 +5,14 @@ import {
   commitReminder,
   compactAtTurnEnd,
   contextNote,
+  hasCommittedLine,
+  hasErrorText,
   isCommitCall,
   isRemindableCommit,
   isScriptCallId,
+  isUserPrompt,
   limitOption,
+  markArgsLine,
   markArgsText,
   markCallOf,
   markInstructions,
@@ -27,14 +31,42 @@ import {
   runGit,
   scriptCommitLogged,
   settleCompaction,
+  shellTools,
   shouldNudge,
   shouldRemind,
   sizeLine,
   sizeNudge,
   skillAddResume,
   skillResumeCall,
+  splitPrompt,
 } from './logic'
 import type { Holds, Limits, Mark, MarkCall, OwnCompact, PendingCommand, Same, TurnCells } from './logic'
+import {
+  applyPartialCompaction,
+  armIdleCacheTimer,
+  cancelIdleCacheTimer,
+  captureDynamicEventOrder,
+  clearDynamicCommitHashes,
+  compactDynamicAtTurnEnd,
+  consumeDynamicReflogCommit,
+  dynamicReflogArguments,
+  emptyDynamicState,
+  extractCommittedHash,
+  isAgentOrigin,
+  isDryRunCommit,
+  markDynamicCommitHashConsumed,
+  onDynamicBusyMarked,
+  onDynamicCompactionSettled,
+  onDynamicPromptSubmit,
+  onDynamicTurnStart,
+  readDynamicCompactContext,
+  readUsageWithBreakdown,
+  recordShellOutcome,
+  restoredDynamicState,
+  stripDynamicReflogHashes,
+  thresholdsFromUsage,
+} from './dynamic'
+import type { DynamicCells, DynamicConfig, DynamicState, PendingPartial } from './dynamic'
 
 // compact-timing for Code Mode. Claude Code turns Code Mode off when a mod listens to `tool.call` (or another tool
 // event), and only a `tool.call` hook can answer a tool a plugin registers. So the model sets the mark with a skill,
@@ -63,6 +95,8 @@ const markCalls = atom({ plugin: 'compact-timing-code-mode', key: 'markCalls' } 
 type ScriptRun = { startedAt: number; reminded: boolean }
 const idleScript: ScriptRun = { startedAt: 0, reminded: false }
 const script = atom({ plugin: 'compact-timing-code-mode', key: 'script' } as const, idleScript)
+const dynamicState = atom({ plugin: 'compact-timing-code-mode', key: 'dynamicState' } as const, emptyDynamicState)
+const pendingPartial = atom({ plugin: 'compact-timing-code-mode', key: 'pendingPartial' } as const, null as PendingPartial)
 
 // The atoms check that the logic's shapes fit the stored ones; these check the other way, so neither can drift.
 type Stored = PluginState['compact-timing-code-mode']
@@ -73,7 +107,9 @@ export type StoredShapesMatch = Holds<
     Same<Stored['markCalls'][number], MarkCall>,
     Same<Stored['commands'][string], PendingCommand>,
     Same<Stored['script'], ScriptRun>,
-  ] extends [true, true, true, true, true]
+    Same<Stored['dynamicState'], DynamicState>,
+    Same<Stored['pendingPartial'], PendingPartial>,
+  ] extends [true, true, true, true, true, true, true]
     ? true
     : false
 >
@@ -110,18 +146,89 @@ function turnCells($: StateDollar): TurnCells {
   }
 }
 
+function dynCells($: StateDollar): DynamicCells {
+  return {
+    dyn: { read: () => read($, dynamicState), update: change => update($, dynamicState, change, { lasts: 'transcript' }) },
+    partial: { read: () => read($, pendingPartial), update: change => update($, pendingPartial, change) },
+  }
+}
+
 export const register: Register = (on, options) => {
   const limits: Limits = {
     boundaryTokens: limitOption(options.boundaryTokens, 200_000),
     softTokens: limitOption(options.softTokens, 300_000),
   }
   const isContextNoteOn = options.contextNote !== false
+  const dynamicConfig: DynamicConfig = {
+    dynamicMode: options.dynamicMode === true,
+    sidecarJudge: options.dynamicMode === true && options.sidecarJudge !== false,
+    partialCompact: options.dynamicMode === true && options.partialCompact !== false,
+  }
+  let inTurn = false
+  let pendingPrompts = 0
+  // Causal order when the current top-level REPL script began, plus tracking of recorded `repl_` shell calls
+  // that executed AFTER a `mark busy` Skill call inside the same REPL script.
+  let scriptStartOrder = 0
+  let seenBusySkillInScript = false
+  const scriptCallsAfterBusy = new Set<string>()
+  const isBusyForIdle = () => inTurn || pendingPrompts > 0
+
+  if (dynamicConfig.dynamicMode) {
+    on('turn.start', async ($, e, next) => {
+      if (e.agentId === undefined) {
+        inTurn = true
+        scriptStartOrder = 0
+        seenBusySkillInScript = false
+        scriptCallsAfterBusy.clear()
+        await onDynamicTurnStart($, dynCells($))
+      }
+      return next(e)
+    })
+    on('session.measure', { changed: 'promptCache' }, async ($, e, next) => {
+      if (!isBusyForIdle()) await armIdleCacheTimer($, turnCells($), dynCells($), plugin, limits, dynamicConfig, isBusyForIdle)
+      return next(e)
+    })
+    on('session.end', async ($, e, next) => {
+      inTurn = false
+      pendingPrompts = 0
+      scriptStartOrder = 0
+      seenBusySkillInScript = false
+      scriptCallsAfterBusy.clear()
+      await cancelIdleCacheTimer($, true)
+      await clearDynamicCommitHashes($)
+      return next(e)
+    })
+  }
 
   on('session.append', async ($, e, next) => {
     const blocks = (Array.isArray(e.message.content) ? e.message.content : []) as Block[]
     if (e.door === 'response') {
       const uses = blocks.filter(block => block.type === 'tool_use')
       const isSubagent = e.agentId !== undefined
+      if (dynamicConfig.dynamicMode && !isSubagent) {
+        if (uses.some(use => use.name === 'REPL' && !isScriptCallId(use.id))) {
+          scriptStartOrder = captureDynamicEventOrder()
+          seenBusySkillInScript = false
+          scriptCallsAfterBusy.clear()
+        }
+        // Track exact intra-script execution order from recorded `repl_` tool_use blocks:
+        // a shell call after a `busy` mark Skill call in the same script supersedes that `busy`,
+        // while a `busy` Skill call after an earlier shell call clears `scriptCallsAfterBusy`.
+        for (const use of uses) {
+          if (!isScriptCallId(use.id)) continue
+          const input = (use.input ?? {}) as Record<string, unknown>
+          if (
+            use.name === 'Skill' &&
+            (input.skill === markSkill || input.skill === markSkillName) &&
+            parseMarkArgs(`${markArgsLine}\n${String(input.args ?? '')}`)?.state === 'busy'
+          ) {
+            seenBusySkillInScript = true
+            scriptCallsAfterBusy.clear()
+          } else if (typeof use.id === 'string' && typeof use.name === 'string' && shellTools.includes(use.name)) {
+            if (seenBusySkillInScript) scriptCallsAfterBusy.add(use.id)
+          }
+        }
+      }
       const calls = uses.flatMap(use => markCallOf(use, e.agentId) ?? [])
       if (calls.length > 0) await update($, markCalls, previous => [...previous, ...calls].slice(-maxMarkCalls)).catch(() => undefined)
       // Only a script that may commit needs its start time; most Code Mode steps are scripts.
@@ -132,9 +239,11 @@ export const register: Register = (on, options) => {
         ? []
         : uses.flatMap(use => {
             const input = (use.input ?? {}) as Record<string, unknown>
-            return typeof use.id === 'string' && typeof use.name === 'string' && isCommitCall(use.name, input)
-              ? [[use.id, { tool: use.name, command: String(input.command) }] as const]
-              : []
+            const track =
+              typeof use.id === 'string' &&
+              typeof use.name === 'string' &&
+              (isCommitCall(use.name, input) || (dynamicConfig.dynamicMode && shellTools.includes(use.name) && typeof input.command === 'string'))
+            return track ? [[use.id, { tool: use.name as string, command: String(input.command) }] as const] : []
           })
       if (commits.length > 0)
         await update($, commands, previous => Object.fromEntries([...Object.entries(previous), ...commits].slice(-maxCommands))).catch(() => undefined)
@@ -143,6 +252,8 @@ export const register: Register = (on, options) => {
     if (e.door !== 'tool-result') return next(e)
     const results = blocks.filter(block => block.type === 'tool_result' && typeof block.tool_use_id === 'string')
     if (results.length === 0) return next(e)
+    // Capture causal order synchronously at hook entry BEFORE any await (commands, usage, reflog).
+    const appendEventAt = dynamicConfig.dynamicMode && e.agentId === undefined ? captureDynamicEventOrder() : undefined
     // A direct mark call whose result came while it is still pending never ran the skill: drop it, in any agent, so it
     // can't be matched to a later call. Only a direct call is kept by id, and in Code Mode most calls are a script's.
     const resultIds = new Set(results.map(block => String(block.tool_use_id)))
@@ -163,29 +274,76 @@ export const register: Register = (on, options) => {
     const notes = new Map<Block, string[]>()
     const add = (block: Block, text: string) => notes.set(block, [...(notes.get(block) ?? []), text])
     try {
-      const [current, tokens, isFromAgent] = await Promise.all([
+      const [current, usage, isFromAgent] = await Promise.all([
         read($, mark).catch(() => null),
-        $.session.usage().then(usage => usage.context.tokens).catch(() => undefined),
+        dynamicConfig.dynamicMode ? readUsageWithBreakdown($) : $.session.usage().catch(() => undefined),
         read($, fromAgent).catch(() => false),
       ])
+      const tokens = usage?.context.tokens
+      const activeLimits: Limits = dynamicConfig.dynamicMode
+        ? (() => {
+            const t = thresholdsFromUsage(limits, usage)
+            return { boundaryTokens: t.warmBoundaryTokens, softTokens: t.nudgeTokens }
+          })()
+        : limits
       // The scripts' reminder is given once (`ScriptRun`); also within this row, as the store may fail.
       const isScriptRow = [...calls.keys()].some(block => isScriptCallId(block.tool_use_id))
-      const run = isScriptRow && shouldRemind(current, tokens, limits) ? await read($, script).catch(() => idleScript) : idleScript
+      const hasScriptCommitCall =
+        isScriptRow && [...calls.entries()].some(([block, call]) => isScriptCallId(block.tool_use_id) && isCommitCall(call.tool, { command: call.command }))
+      const needScriptRun = isScriptRow && (shouldRemind(current, tokens, activeLimits) || (dynamicConfig.dynamicMode && hasScriptCommitCall))
+      const run = needScriptRun ? await read($, script).catch(() => idleScript) : idleScript
       let isScriptReminded = run.reminded
       // A call a script made is recorded with no output, so whether it committed is read from HEAD's reflog since the
-      // step started, once for the row. Under a `busy` mark the words are enough, as with a direct call. Without a
-      // start time, or where the reflog can't tell (`scriptCommitLogged`), the words decide, as for a silent direct call.
-      const startedAt = isScriptRow && !isScriptReminded && current?.state !== 'busy' ? run.startedAt : 0
-      const reflog = startedAt > 0 ? await runGit($, reflogArguments, { timeoutMs: reflogTimeout }) : null
+      // step started, once for the row. For reminders under a `busy` mark the words are enough; in dynamic mode,
+      // confirmed commit evidence is collected independently of reminder thresholds, `busy`, and deduplication gates.
+      const reminderStartedAt = isScriptRow && !isScriptReminded && current?.state !== 'busy' ? run.startedAt : 0
+      const dynamicStartedAt = dynamicConfig.dynamicMode && hasScriptCommitCall ? run.startedAt : 0
+      const startedAt = dynamicStartedAt > 0 ? dynamicStartedAt : reminderStartedAt
+      const reflogArgs = dynamicConfig.dynamicMode ? dynamicReflogArguments : reflogArguments
+      const reflog = startedAt > 0 ? await runGit($, reflogArgs, { timeoutMs: reflogTimeout }) : null
+      const legacyReflog =
+        reflog && !('error' in reflog) && dynamicConfig.dynamicMode
+          ? { exitCode: reflog.exitCode, stdout: stripDynamicReflogHashes(reflog.stdout) }
+          : reflog
       const endedAt = Date.now()
       let resumeReminded: Block | undefined
       for (const [block, call] of calls) {
-        if (block.is_error === true || !shouldRemind(current, tokens, limits)) continue
+        const text = resultText(block.content)
+        const isCommitCmd = isCommitCall(call.tool, { command: call.command })
         const isScript = isScriptCallId(block.tool_use_id)
+        // Recorded script results are appended AFTER the script finishes: calls before a `mark busy` in the same
+        // script inherit `scriptStartOrder` (older than `busy`), while calls recorded AFTER `mark busy` in that
+        // script use `appendEventAt` (newer than `busy`).
+        const callEventAt =
+          isScript && scriptStartOrder > 0 && !scriptCallsAfterBusy.has(String(block.tool_use_id))
+            ? scriptStartOrder
+            : appendEventAt
+        if (block.is_error === true) {
+          if (dynamicConfig.dynamicMode && hasErrorText(text)) {
+            await recordShellOutcome($, dynCells($), { isConfirmedCommit: false, isFailureWithText: true, isSuccess: false, command: call.command, eventAt: callEventAt })
+          }
+          continue
+        }
+        const logged = legacyReflog !== null && isScript && isCommitCmd ? scriptCommitLogged(legacyReflog, startedAt, endedAt, call.command) : null
+        // Dynamic mode requires call-attributable commit evidence (unquoted non-dry-run git commit output line,
+        // or a unique unconsumed hash/subject-matched reflog entry for this specific call).
+        const isDryRun = isDryRunCommit(call.command)
+        const printedCommit = isCommitCmd && !isDryRun && hasCommittedLine(text)
+        if (dynamicConfig.dynamicMode && printedCommit) {
+          await markDynamicCommitHashConsumed($, extractCommittedHash(text))
+        }
+        const isConfirmedCommit =
+          dynamicConfig.dynamicMode &&
+          isCommitCmd &&
+          !isDryRun &&
+          (printedCommit || (isScript && (await consumeDynamicReflogCommit($, reflog, startedAt, endedAt, call.command, true))))
+        const reminderLogged = reminderStartedAt > 0 ? logged : null
+        const isCommitted = isCommitCmd && (reminderLogged ?? isRemindableCommit(call.tool, { command: call.command }, text, current))
+        if (dynamicConfig.dynamicMode) {
+          await recordShellOutcome($, dynCells($), { isConfirmedCommit, isFailureWithText: false, isSuccess: true, command: call.command, tokens, eventAt: callEventAt })
+        }
+        if (!isCommitted || !shouldRemind(current, tokens, activeLimits)) continue
         if (isScript && isScriptReminded) continue
-        const logged = reflog !== null && isScript ? scriptCommitLogged(reflog, startedAt, endedAt, call.command) : null
-        const isCommitted = logged ?? isRemindableCommit(call.tool, { command: call.command }, resultText(block.content), current)
-        if (!isCommitted) continue
         if (isScript) {
           isScriptReminded = true
           // Decided inside the write: another row of the step's scripts may be judged at the same time.
@@ -201,7 +359,7 @@ export const register: Register = (on, options) => {
       }
       // The nudge comes with a commit reminder too, since only it says how many tokens the context holds. The reminder
       // that names `resume` already says to set the mark now, so then only the size is added, in the same note.
-      if (tokens !== undefined && shouldNudge(current, tokens, isNudged, limits)) {
+      if (tokens !== undefined && shouldNudge(current, tokens, isNudged, activeLimits)) {
         // Decided inside the write: rows of parallel calls arrive at the same time, and only one may send the nudge.
         let isFirst = false
         const isStored = await turnCells($).nudged.update(previous => {
@@ -238,6 +396,8 @@ export const register: Register = (on, options) => {
   })
 
   on('skill.prompt', async ($, e, next) => {
+    // Capture causal order synchronously at hook entry BEFORE awaiting `next(e)` or state reads.
+    const skillEventAt = dynamicConfig.dynamicMode && e.skill === markSkill ? captureDynamicEventOrder() : undefined
     const result = await next(e)
     if (e.skill !== markSkill) return result
     // Which pending call ran the skill (`matchMarkCall`); none when the user typed it.
@@ -251,11 +411,24 @@ export const register: Register = (on, options) => {
     if ((call as MarkCall | undefined)?.agentId !== undefined) return { text: 'Only the main conversation sets the compaction mark.' }
     const parsed = parseMarkArgs(e.text)
     if (!parsed) return { text: 'The mark was not set: the first line of the arguments must be `boundary` or `busy`.' }
-    const tokens = parsed.resume || parsed.state === 'boundary' ? await $.session.usage().then(usage => usage.context.tokens).catch(() => undefined) : undefined
+    const usage =
+      parsed.resume || parsed.state === 'boundary'
+        ? dynamicConfig.dynamicMode
+          ? await readUsageWithBreakdown($)
+          : await $.session.usage().catch(() => undefined)
+        : undefined
+    const tokens = usage?.context.tokens
+    const activeLimits: Limits = dynamicConfig.dynamicMode
+      ? (() => {
+          const t = thresholdsFromUsage(limits, usage)
+          return { boundaryTokens: t.warmBoundaryTokens, softTokens: t.nudgeTokens }
+        })()
+      : limits
     const isFromAgent = parsed.state === 'boundary' ? await read($, fromAgent).catch(() => false) : false
-    const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, limits, isFromAgent)).then(() => true, () => false)
+    const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, activeLimits, isFromAgent)).then(() => true, () => false)
     if (!isStored) return { text: 'The mark was not set: the plugin could not store it.' }
-    return { text: markResult(parsed, tokens, limits, isFromAgent) }
+    if (dynamicConfig.dynamicMode && parsed.state === 'busy') await onDynamicBusyMarked($, dynCells($), skillEventAt)
+    return { text: markResult(parsed, tokens, activeLimits, isFromAgent) }
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -266,14 +439,51 @@ export const register: Register = (on, options) => {
     if (pendingCalls.some(call => call.agentId === e.agentId))
       await update($, markCalls, previous => previous.filter(call => call.agentId !== e.agentId)).catch(() => undefined)
     if (e.agentId !== undefined) return result
+    inTurn = false
+    scriptStartOrder = 0
+    seenBusySkillInScript = false
+    scriptCallsAfterBusy.clear()
     // A failed read falls through to the write: a start time must not reach the next turn.
     const run = await read($, script).catch(() => null)
     if (run === null || run.startedAt !== 0 || run.reminded) await update($, script, () => idleScript).catch(() => undefined)
-    await compactAtTurnEnd($, turnCells($), plugin, limits, e.isAborted === true)
+    if (dynamicConfig.dynamicMode) {
+      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), plugin, limits, e.isAborted === true, dynamicConfig)
+      await armIdleCacheTimer($, turnCells($), dynCells($), plugin, limits, dynamicConfig, isBusyForIdle)
+    } else {
+      await compactAtTurnEnd($, turnCells($), plugin, limits, e.isAborted === true)
+    }
     return result
   })
 
-  on('prompt.submit', ($, e, next) => promptWithNote($, e, next, turnCells($), limits, isContextNoteOn, markSkillName))
+  on('prompt.submit', async ($, e, next) => {
+    const blockIdle = dynamicConfig.dynamicMode && isUserPrompt(e)
+    // Capture causal order and block idle dispatch synchronously BEFORE any awaited lookup in `promptWithNote`.
+    const promptEventAt = blockIdle ? captureDynamicEventOrder() : undefined
+    if (blockIdle) pendingPrompts++
+    try {
+      if (blockIdle) await cancelIdleCacheTimer($)
+      return await promptWithNote(
+        $,
+        e,
+        next,
+        turnCells($),
+        limits,
+        isContextNoteOn,
+        markSkillName,
+        dynamicConfig.dynamicMode
+          ? async () => {
+              if (!isUserPrompt(e)) return null
+              const { request } = splitPrompt(e.text, e.origin.kind === 'sdk')
+              if (request === null) return null
+              const fromAgentNow = await isAgentOrigin($, turnCells($))
+              return onDynamicPromptSubmit($, request, dynCells($), limits, dynamicConfig, fromAgentNow, promptEventAt)
+            }
+          : undefined,
+      )
+    } finally {
+      if (blockIdle) pendingPrompts = Math.max(0, pendingPrompts - 1)
+    }
+  })
 
   on('command.run', async ($, e, next) => {
     await markOwnCompact(e, turnCells($).ownCompact, plugin)
@@ -284,15 +494,53 @@ export const register: Register = (on, options) => {
   // Claude Code clears live state itself on `/clear` after `session.end` flushes the ending transcript, so `session.end`
   // must not overwrite kept values (which would erase the old conversation's mark if it is later resumed).
   on('state.set', { plugin: 'compact-timing-code-mode' }, ($, e, next) =>
-    next(next.origin.plugin === 'engine' ? ({ ...e, value: restoredValue(e.key, e.value) } as typeof e) : e),
+    next(
+      next.origin.plugin === 'engine'
+        ? ({ ...e, value: e.key === 'dynamicState' ? restoredDynamicState(e.value) : restoredValue(e.key, e.value) } as typeof e)
+        : e,
+    ),
   ).catch((_$, e, next) =>
     next.called ? next(e) : next.origin.plugin === 'engine' ? { deny: 'compact-timing-code-mode: could not check restored state' } : next(e),
   )
 
   on('session.compact', async ($, e, next) => {
     const cells = turnCells($)
+    let isOwnDynamic = false
+    if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger === 'manual') {
+      const ctx = await readDynamicCompactContext($, cells, dynCells($))
+      isOwnDynamic = ctx.isOwn
+      if (ctx.mustSkipReason !== null) {
+        const skipped = { skip: ctx.mustSkipReason }
+        await settleCompaction(e, skipped, cells)
+        return skipped
+      }
+      if (ctx.isOwn && ctx.spec) {
+        const partialResult = await applyPartialCompaction(e, next, cells, ctx.spec, {
+          markTool: 'Skill',
+          isPointerMode: false,
+          isAdaptive: false,
+          pointerParts: null,
+          committedCallIds: [],
+        })
+        if (partialResult !== null) {
+          if (partialResult.skip === undefined) {
+            const now = await $.clock.now().catch(() => Date.now())
+            await onDynamicCompactionSettled(dynCells($), { isPartial: true, preserveProtection: true, now })
+          }
+          return partialResult
+        }
+      }
+    }
     const result = await next(await markInstructions(e, cells.mark, 'Skill'))
     await settleCompaction(e, result, cells)
+    if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
+      const now = await $.clock.now().catch(() => Date.now())
+      await onDynamicCompactionSettled(dynCells($), {
+        isPartial: false,
+        preserveProtection: e.trigger === 'manual' && !isOwnDynamic,
+        now,
+      })
+    }
     return result
   })
 }

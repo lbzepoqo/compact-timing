@@ -148,6 +148,20 @@ The requests and files are recorded as the session runs, because the plugin can 
 
 The plugin answers the pointer compaction itself, so a compaction hook from another plugin that runs after compact-timing's does not run for it. An adaptive summary goes through those hooks as any summary does.
 
+## Dynamic mode
+
+Off by default (`dynamicMode: true` in `/plugin configure`, supported by both `compact-timing` and `compact-timing-code-mode`). Dynamic mode replaces static thresholds and manual-only boundary detection with a context- and cache-aware controller that also works when the model never calls `mark`:
+
+- **Window, bloat and prompt-cache thresholds.** Reads Claude Code's `autoCompactThreshold` (or model window), `messageBreakdown` (`toolResultTokens`) and `promptCache` (`isWarm`, `expiresAt`, `ttl`) via `$.session.usage({ breakdown: "summary" })`. Adapts automatically to 200k, 400k and 1M windows, lowers boundary thresholds by 15% when stale tool outputs exceed 55% of conversation tokens, and compacts earlier at boundaries when the prompt cache is cold or expiring within 3 minutes (avoiding a full cache write on dead context).
+- **Automatic commit and debugging boundaries.** A confirmed `git commit` records a boundary and split point even without a manual `mark`. A shell command that fails with error text automatically protects the conversation from full-wipe compaction (taking precedence even over a manual `boundary` mark) until a later non-read-only shell command succeeds or commits; stale manual `busy` marks are superseded if a confirmed commit succeeds with no failure or a confirmed topic shift starts a new task.
+- **Surgical partial compaction (`partialCompact`, default true).** When earlier finished work (before a commit, topic shift or judge boundary) sits behind an active task or debugging sequence, `session.compact` verifies the split anchor and checks that no `tool_use_id` crosses the cut, compacts only the messages before the split point, and returns the trailing active messages verbatim via their engine `handle` — in both summary mode and pointer mode. If no clean split exists during a protected `busy`, debugging or waiting step, compaction is skipped rather than wiping active work; otherwise it falls back to standard full compaction.
+- **Budgeted sidecar judge (`sidecarJudge`, default true).** On conversations above the floor (~80k tokens), uses a fast, schema-constrained Haiku `$.model.complete` call (3s–6s timeout) to classify:
+  - topic shifts / transcript necessity on `prompt.submit` (only after a zero-cost lexical and idle-gap pre-filter flags a candidate, splitting only when prior context is `unrelated` or `summary_only`),
+  - non-commit task boundaries at `turn.complete` when no explicit `mark` or commit already decided the turn, and
+  - pointer handoff focus and visible `userSteps` enrichment before pointer-mode boundaries (pointer-only replacement requires an explicit `boundary` mark with explicit `userSteps`; automatic boundaries and clipped sidecar excerpts summarize instead so open user steps and exact commands are never dropped).
+  Turn `sidecarJudge` off for deterministic-only dynamic mode with zero extra model calls.
+- **Idle cache-expiry pre-compaction.** Listens to `session.measure` (`promptCache`) and schedules a one-shot `$.clock.after` timer 2 minutes before `expiresAt` (guarded by a per-session generation counter and cancelled immediately on `turn.start` or `session.end`). If the session stays idle on a finished boundary or a dead prefix until the cache is about to expire, it pre-compacts while the cache is still warm — never on delegated-agent threads (failing closed when origin cannot be verified), under an active `busy` mark, or during an unresolved failure without a safe earlier split.
+
 ## Code Mode
 
 ```sh
@@ -161,7 +175,7 @@ If you installed `compact-timing` from the `lbzepoqo/claude-plugins` marketplace
 - **Reminders as text.** The commit reminder and the size nudge are added to the result of the shell call the model made itself. A call the model's JavaScript made in Code Mode is recorded only after the script ran, with no output, so its reminder comes as a separate note, and whether it committed is read from the session folder's HEAD reflog (`git reflog`) since the script started. The scripts of one step get one reminder, so a later commit command of theirs, which may have committed nothing, brings no second one. A command that may commit in another folder (`cd`, `pushd` or `Set-Location` where a command starts, `git -C` before the subcommand, also after git's own options, `--git-dir`, `GIT_DIR=`; not those words in a commit message) gets the reminder without that check when the session folder's reflog shows nothing. A commit in a folder that an earlier command moved the shell to gets no reminder, since the plugin doesn't see that move. Any commit in the session folder since the script started counts, so a script whose commit failed while a subagent or another session committed there still gets the reminder.
 - **Subagents.** The skill's hook isn't told which agent called it, so the plugin records each call that may run the skill, with whose it is, and matches the skill's arguments to them. A direct call whose result comes before the skill ran (it was denied or failed) is dropped. In Code Mode both the main conversation and subagents call the skill from a script; the plugin reads a script's arguments when the script is only that call, with the arguments as a plain string, as the model writes it. When two agents have a call waiting at the same time with the same arguments, or a script whose arguments can't be read, the skill's run can be matched to the wrong one. A subagent's call sets no mark.
 - **No pointer mode.** The work digest needs each call's output, which those recorded calls don't hold. Every compaction is a summary, with the same instructions as `compact-timing`'s.
-- **Settings:** `boundaryTokens`, `softTokens` and `contextNote`, as below, under `compact-timing-code-mode@compact-timing`.
+- **Settings:** `boundaryTokens`, `softTokens`, `contextNote`, `dynamicMode`, `sidecarJudge` and `partialCompact`, as below, under `compact-timing-code-mode@compact-timing`. Dynamic mode uses `session.append` and `session.measure` with zero `tool.*` hooks, so Code Mode stays on.
 
 Tested with Claude Code 2.1.325 and Sonnet in the terminal. Both plugins install from this repo's marketplace; the installed `compact-timing` lists no skill and still adds its `mark` tool. The runs below loaded the plugin with `--plugin-dir`, the subagent one from the installed copy:
 
@@ -179,6 +193,9 @@ Tested with Claude Code 2.1.325 and Sonnet in the terminal. Both plugins install
 | `contextNote` | true | Send the note on a prompt once the context reaches `boundaryTokens` |
 | `pointerMode` | false | At a `boundary` mark, replace the conversation with a pointer instead of a summary |
 | `adaptivePointer` | true | In pointer mode, make a summary with the pointer's parts after it when the focus is missing or under 200 characters, or the last shell command failed (see [Adaptive](#adaptive-a-summary-when-the-pointer-would-be-thin)) |
+| `dynamicMode` | false | Enable adaptive window/bloat/cache thresholds, automatic commit and debugging tracking, idle cache-expiry pre-compaction, sidecar judgment and surgical partial compaction (see [Dynamic mode](#dynamic-mode)) |
+| `sidecarJudge` | true | In dynamic mode, run budgeted Haiku JSON classifications for topic shifts, non-commit boundaries, and timeout-bounded pointer handoff enrichment. Set to `false` for deterministic-only dynamic mode with zero extra model calls |
+| `partialCompact` | true | In dynamic mode, keep post-boundary active messages verbatim via engine handles while compacting earlier finished tasks |
 
 Change them with `/plugin configure compact-timing@compact-timing` in Claude Code, or from the shell:
 
@@ -212,4 +229,4 @@ claude plugin validate code-mode
 (cd code-mode && claude plugin test .)
 ```
 
-Both plugins share the logic in `code-mode/hooks/logic.ts`: a plugin can import only files inside its own folder, and `code-mode` sits inside the root plugin's. The root run also picks up `code-mode/tests`; its tests that need the Code Mode plugin's hooks return at once there, so run them from `code-mode`.
+Both plugins share the logic in `code-mode/hooks/logic.ts` and `code-mode/hooks/dynamic.ts`: a plugin can import only files inside its own folder, and `code-mode` sits inside the root plugin's. The root run also picks up `code-mode/tests`; its tests that need the Code Mode plugin's hooks return at once there, so run them from `code-mode`. An offline replay benchmark (`scripts/eval-replay.ts`, run with `bun run scripts/eval-replay.ts`) replays local Claude Code transcripts read-only to measure token economics and mistimed compactions.

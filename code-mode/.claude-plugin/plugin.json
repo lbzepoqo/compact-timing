@@ -27,6 +27,24 @@
       "title": "Context note",
       "description": "Once the context reaches boundaryTokens, tell the model to suggest /clear or a handoff when a request starts unrelated work, and to set the boundary mark at the next break when it continues the work",
       "default": true
+    },
+    "dynamicMode": {
+      "type": "boolean",
+      "title": "Dynamic mode",
+      "description": "Adapt compaction thresholds to the model's compaction window, tool-output bloat and prompt-cache lifetime, auto-detect commit and debugging boundaries without requiring manual marks, pre-compact idle sessions before prompt-cache expiry, and keep active work verbatim via partial compaction",
+      "default": false
+    },
+    "sidecarJudge": {
+      "type": "boolean",
+      "title": "Sidecar judge",
+      "description": "In dynamic mode, run budgeted Haiku JSON classifications for topic shifts on prompt submit and non-commit boundaries at turn end. Turn off for deterministic-only dynamic mode with zero extra model calls",
+      "default": true
+    },
+    "partialCompact": {
+      "type": "boolean",
+      "title": "Partial compaction",
+      "description": "In dynamic mode, surgically compact earlier finished tasks while keeping the active task's recent messages verbatim via their engine handles",
+      "default": true
     }
   }
 }
