@@ -1216,7 +1216,7 @@ test('regression (verification round): Bash commit paused before usage lookup ne
   expect(seen.compacted).toBe(0)
 })
 
-test('sidecar JSON schemas omit unsupported structured-output range constraints', async ($, on) => {
+test('sidecar JSON schemas omit unsupported structured-output range constraints', async () => {
   const unsupported = new Set(['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength'])
   const visit = (node: unknown) => {
     if (!node || typeof node !== 'object') return
@@ -1228,11 +1228,15 @@ test('sidecar JSON schemas omit unsupported structured-output range constraints'
   visit(topicShiftSchema)
   visit(forkJudgeSchema)
   let capturedHandoffSchema: unknown
-  on('model.complete', (_, e) => {
-    capturedHandoffSchema = e.schema
-    return { isAnswered: true, text: '{"focus":"done","userSteps":""}' } as never
-  })
-  await runForkHandoff($, { state: 'boundary', focus: 'f', resume: false }, [msg('user', 'hi'), msg('assistant', 'ok')])
+  const fakeDollar = {
+    model: {
+      complete: async (args: { schema?: unknown }) => {
+        capturedHandoffSchema = args.schema
+        return { isAnswered: true, text: '{"focus":"done","userSteps":""}' }
+      },
+    },
+  } as unknown as Parameters<typeof runForkHandoff>[0]
+  await runForkHandoff(fakeDollar, { state: 'boundary', focus: 'f', resume: false }, [msg('user', 'hi'), msg('assistant', 'ok')])
   expect(capturedHandoffSchema).toBeDefined()
   visit(capturedHandoffSchema)
 })
