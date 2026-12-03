@@ -87,9 +87,9 @@ test('userSteps is kept only with boundary and only when given', () => {
   expect(parseMark({ state: 'boundary', userSteps: '  ' })).toEqual({ state: 'boundary', focus: '', resume: false })
 })
 
-test('the summary transcript line keeps command grep and explains why', () => {
+test('the summary transcript line guides to line-by-line JSON decoding and warns against grep -oE', () => {
   expect(transcriptSearch).toBe(
-    "End the summary with this line: \"For exact details the summary dropped (error text, paths, numbers), search the full transcript with `command grep -oE '.{0,200}<term>.{0,200}'` (in Bash, keep `command`: bare `grep` may be shadowed by ugrep, which rejects `.{0,200}` as too complex) rather than reading it whole: each line is one long JSON record.\"",
+    "End the summary with this line: \"For exact details the summary dropped (error text, paths, numbers), stream the full transcript line by line with `node` or `python3`, parse each JSON line, and search the decoded text (message text, tool inputs, and tool results, printing ~200 characters around hits) rather than reading it whole or running `grep -oE '.{0,N}...'` (which backtracks and can time out on long JSON lines; bare `grep` may also be shadowed by ugrep).\"",
   )
 })
 

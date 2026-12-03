@@ -532,12 +532,14 @@ export const openUserSteps =
 
 /**
  * Claude Code appends the transcript path to the summary and says to read it, but a transcript holds one long JSON
- * record per line, so reading it whole refills the context the compaction freed. `command` skips Claude Code's shell
- * function shadowing `grep` with ugrep (which rejects `.{0,200}` as too complex); spelling that out stops models
- * from dropping `command` when they run the search.
+ * record per line, so reading it whole refills the context the compaction freed. Earlier versions suggested
+ * `command grep -oE '.{0,200}<term>.{0,200}'`, which backtracks on long JSON lines (timing out past 120 s on a 17 MB
+ * transcript) and emits raw JSON-escaped text. Streaming and parsing each JSON line with `node` or `python3` before
+ * matching decoded text (including tool results, where shell errors live, and paths like `C:\...` that JSON escapes)
+ * runs in linear time (~160 ms on that 17 MB transcript) and prints clean snippets.
  */
 export const transcriptSearchHow =
-  "search the full transcript with `command grep -oE '.{0,200}<term>.{0,200}'` (in Bash, keep `command`: bare `grep` may be shadowed by ugrep, which rejects `.{0,200}` as too complex) rather than reading it whole: each line is one long JSON record."
+  "stream the full transcript line by line with `node` or `python3`, parse each JSON line, and search the decoded text (message text, tool inputs, and tool results, printing ~200 characters around hits) rather than reading it whole or running `grep -oE '.{0,N}...'` (which backtracks and can time out on long JSON lines; bare `grep` may also be shadowed by ugrep)."
 export const transcriptSearch = `End the summary with this line: "For exact details the summary dropped (error text, paths, numbers), ${transcriptSearchHow}"`
 
 const maxCommitLines = 40
