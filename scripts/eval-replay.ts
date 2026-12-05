@@ -556,7 +556,7 @@ function simulateBaseline(sessions: readonly SessionTimeline[], stripMarks: bool
     let prevTtlMs = 3_600_000
     let cacheValid = false
     let currentMark: Mark | null = null
-    let pendingMissedBoundarySteps = -1 // counts steps after an uncompacted non-commit boundary while >= 120k
+    let pendingMissedBoundarySteps = -1 // counts steps after an uncompacted non-commit boundary while >= boundaryTokens
 
     for (const t of s.turns) {
       let nudgedInTurn = false
@@ -669,7 +669,7 @@ function simulateBaseline(sessions: readonly SessionTimeline[], stripMarks: bool
         }
         cacheValid = false
         pendingMissedBoundarySteps = -1
-      } else if (t.gtNonCommitBoundary && simTokens >= 120_000 && pendingMissedBoundarySteps < 0) {
+      } else if (t.gtNonCommitBoundary && simTokens >= DEFAULT_LIMITS.boundaryTokens && pendingMissedBoundarySteps < 0) {
         pendingMissedBoundarySteps = 0
       }
     }
@@ -1098,8 +1098,8 @@ function simulateDynamic(
         }
         pendingMissedBoundarySteps = -1
       } else {
-        // Not compacted this turn: check if a non-commit boundary was left uncompacted
-        if (t.gtNonCommitBoundary && simTokens >= 120_000 && pendingMissedBoundarySteps < 0) {
+        // Not compacted this turn: check if a non-commit boundary was left uncompacted past warmBoundaryTokens
+        if (t.gtNonCommitBoundary && simTokens >= thresholdsEnd.warmBoundaryTokens && pendingMissedBoundarySteps < 0) {
           pendingMissedBoundarySteps = 0
         }
         // Idle cache-expiry pre-compaction (`$.clock.after(expiresAt - 120_000)`):

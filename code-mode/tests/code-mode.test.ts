@@ -694,7 +694,7 @@ test('dynamic mode in Code Mode: tracks shell failures and commits via session.a
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 165_000, window: 1_000_000, percent: 17, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 250_000, window: 1_000_000, percent: 25, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)
@@ -733,7 +733,7 @@ test('dynamic mode in Code Mode: tracks shell failures and commits via session.a
     message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: 'cm_f1', content: 'Exit code 1\nAssertionError: boom', is_error: true }] },
   } as never)
   await endTurn($)
-  // At 165k with a rich earlier commit split and an active failure, Code Mode partial-trims Task 1 and keeps Task 2 verbatim!
+  // At 250k with a rich earlier commit split and an active failure, Code Mode partial-trims Task 1 and keeps Task 2 verbatim!
   expect(seen.installed).toHaveLength(1)
   expect(seen.installed[0]?.[0]?.text).toContain('Compacted earlier work (2 messages; kept 2 recent messages verbatim)')
   expect(seen.installed[0]?.slice(1).map(m => m.handle)).toEqual(['h2', 'h3'])
@@ -749,7 +749,7 @@ test('dynamic mode in Code Mode: quiet REPL commit under busy reads HEAD reflog 
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 210_000, window: 1_000_000, percent: 21, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)
@@ -813,7 +813,7 @@ test('dynamic mode in Code Mode: later git commit --dry-run never reuses an earl
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 210_000, window: 1_000_000, percent: 21, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)
@@ -874,7 +874,7 @@ test('dynamic mode in Code Mode: output-confirmed commit consumes hash against r
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 210_000, window: 1_000_000, percent: 21, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)
@@ -965,7 +965,7 @@ test('dynamic mode in Code Mode: REPL commit followed by busy inside same script
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 135_000, window: 1_000_000, percent: 14, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 210_000, window: 1_000_000, percent: 21, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)

@@ -139,8 +139,8 @@ export type CacheStatus = {
 // Expiring within 3 minutes counts as effectively cold for compaction timing: the next turn is
 // likely to pay a full cache write anyway.
 export const expiringSoonMs = 180_000
-// Minimum context floor so short sessions never compact or pay sidecar judge calls.
-const absoluteFloorTokens = 80_000
+// Floor cap on 400k+ windows; scaled proportionally on smaller windows and bounded by limits.boundaryTokens.
+const absoluteFloorTokens = 120_000
 const maxKeywords = 30
 const maxSummaryChars = 300
 
@@ -184,16 +184,25 @@ export const effectiveThresholds = (
 
   const ceiling = Math.max(120_000, inferredCeiling)
   const isToolBloat = hasToolResultBloat(windowOrCeiling?.breakdown)
-  const bloatFactor = isToolBloat ? 0.85 : 1.0
+  const bloatFactor = isToolBloat ? 0.9 : 1.0
   const baseTokens = windowOrCeiling?.baseTokens ?? 35_000
 
-  const floorTokens = Math.max(absoluteFloorTokens, baseTokens + 40_000, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.2)))
-  const coldBoundaryTokens = Math.max(floorTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.24 * bloatFactor)))
-  const warmBoundaryTokens = Math.max(coldBoundaryTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.3 * bloatFactor)))
-  const partialTriggerTokens = Math.max(warmBoundaryTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.36 * bloatFactor)))
-  const nudgeTokens = Math.max(partialTriggerTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.44 * bloatFactor)))
-  const softTokens = Math.max(nudgeTokens + 20_000, Math.min(limits.softTokens, Math.round(ceiling * 0.6)))
-  const minDeadTokens = Math.max(45_000, Math.round(ceiling * 0.13))
+  // Keep dynamic thresholds safely above the ~100k early-compaction churn zone on 400k+ windows
+  // while scaling down proportionally on 200k windows and staying bounded by the user's limits.
+  const scaledFloor = Math.min(absoluteFloorTokens, Math.round(ceiling * 0.4))
+  const floorTokens = Math.min(
+    limits.boundaryTokens,
+    Math.max(scaledFloor, Math.min(baseTokens + 40_000, Math.round(ceiling * 0.4)), Math.round(ceiling * 0.3)),
+  )
+  const coldBoundaryTokens = Math.max(floorTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.45 * bloatFactor)))
+  const warmBoundaryTokens = Math.max(coldBoundaryTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.5 * bloatFactor)))
+  const partialTriggerTokens = Math.max(warmBoundaryTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.6 * bloatFactor)))
+  const softTokens = Math.max(partialTriggerTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.75)))
+  const nudgeTokens = Math.max(partialTriggerTokens, Math.min(softTokens, Math.round(ceiling * 0.7 * bloatFactor)))
+  // Cap minDeadTokens below the largest split that can survive below warmBoundaryTokens (~warmBoundaryTokens - baseTokens)
+  // so 1M ceilings with lower user limits (e.g. 200k boundary) still allow partial trims.
+  const maxReachableDead = Math.max(10_000, Math.round(Math.max(0, warmBoundaryTokens - baseTokens) * 0.6))
+  const minDeadTokens = Math.min(Math.max(45_000, Math.round(ceiling * 0.18)), maxReachableDead)
 
   return {
     ceiling,
@@ -557,9 +566,9 @@ export const shouldIdlePreCompact = (input: {
       splitMessageIndex: state.lastSplit.messageIndex,
     }
   }
-  // Even without an explicit split, if context is past warmBoundaryTokens and idle for an hour,
-  // partial-compacting older turns while keeping the last user turn verbatim saves the whole cold cache write.
-  if (partialCompact && tokens >= thresholds.warmBoundaryTokens) {
+  // Even without an explicit split, if context is past partialTriggerTokens and idle until expiry,
+  // partial-compacting older turns while keeping the last user turn verbatim saves the cold cache write.
+  if (partialCompact && tokens >= thresholds.partialTriggerTokens) {
     return {
       compact: true,
       partial: true,
@@ -739,8 +748,11 @@ export const dynamicTurnDecision = (input: {
   }
 
   // 5. Topic shift detected at the start of this turn: drop the finished old task and keep this turn verbatim!
+  //    Confirmed `unrelated` topic shifts can drop dead earlier context from `floorTokens` (no re-reading
+  //    penalty for an unrelated task), whereas `summary_only` phases wait for `boundaryCutoff`.
   const topicShift = state.pendingTopicShift
-  if (topicShift && (topicShift.relevance === 'unrelated' || topicShift.relevance === 'summary_only') && tokens >= boundaryCutoff) {
+  const topicShiftCutoff = topicShift?.relevance === 'unrelated' ? thresholds.floorTokens : boundaryCutoff
+  if (topicShift && (topicShift.relevance === 'unrelated' || topicShift.relevance === 'summary_only') && tokens >= topicShiftCutoff) {
     if (hasRichSplit && state.lastSplit?.kind === 'topic_shift') {
       return {
         action: 'compact_partial',
@@ -1908,7 +1920,14 @@ export async function onDynamicPromptSubmit(
     .catch(() => undefined)
 
   if (!applied) return null
-  return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is marked for ${config.partialCompact ? 'surgical partial compaction at turn end (keeping this new task verbatim)' : 'compaction at turn end'}.`
+  const boundaryCutoff = cache.isExpiringSoon ? thresholds.coldBoundaryTokens : thresholds.warmBoundaryTokens
+  const topicShiftCutoff = verdict.relevance === 'unrelated' ? thresholds.floorTokens : boundaryCutoff
+  if ((tokens ?? 0) >= topicShiftCutoff) {
+    return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is marked for ${config.partialCompact ? 'surgical partial compaction at turn end (keeping this new task verbatim)' : 'compaction at turn end'}.`
+  }
+  return config.partialCompact
+    ? `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is recorded as a split point for future partial compaction once context reaches ${thousands(thresholds.partialTriggerTokens)} (or at turn end if this turn reaches ${thousands(topicShiftCutoff)}).`
+    : `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Below the ${thousands(topicShiftCutoff)} compaction threshold, so nothing will compact unless this turn reaches it.`
 }
 
 /** Shared compaction runner used by both turn-end and idle cache-expiry pre-compaction. */
