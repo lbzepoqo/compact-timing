@@ -680,6 +680,27 @@ test('dynamic mode: idle cache-expiry pre-compacts before expiry, omits stale to
   expect(seen.toasts.some(t => t.includes('did not run'))).toBe(false)
 })
 
+test('dynamic mode: idle pre-compaction stays off on a 5-minute prompt cache', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  // With a 5-minute TTL a fixed 2-minute lead would compact after 3 minutes idle, while the user may still be reading.
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const messages: SessionMessage[] = [
+    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
+    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
+    msg('user', 'Task 2 follow-up', 'h2'),
+    msg('assistant', 'Working on Task 2', 'h3'),
+  ]
+  const seen = dynamicWorld(on, $, {
+    tokens: 250_000,
+    messages,
+    promptCache: { isWarm: true, ttl: '5m', expiresAt: 1_000_000 + 300_000 },
+    summaryTokensAfter: 9_000,
+  })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await $.session.measure({ changed: ['promptCache'] } as never)
+  await clock.advance(290_000)
+  expect(seen.compactedMessages).toHaveLength(0)
+})
+
 // --- Regression tests for cross-family review findings ---
 
 test('regression: recentFailure beats manual boundary mark, and protected partial with missing handles skips instead of full-wiping', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {

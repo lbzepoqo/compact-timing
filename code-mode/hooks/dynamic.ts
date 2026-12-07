@@ -2161,6 +2161,9 @@ export async function armIdleCacheTimer(
   if (!isCurrent()) return
   const expiresAt = usage?.promptCache?.expiresAt
   if (!usage?.promptCache?.isWarm || expiresAt === undefined) return
+  // Only on a 1-hour cache: on a 5-minute one the fixed lead would compact after about 3 minutes idle,
+  // while the user may still be reading the reply.
+  if (usage.promptCache.ttl !== '1h') return
   const leadMs = 120_000
   const delayMs = expiresAt - leadMs - now
   if (delayMs <= 5_000) return
@@ -2183,7 +2186,7 @@ export async function armIdleCacheTimer(
           // Only pre-compact while the cache is still warm AND within the expiring-soon window
           // (skip if already cold or if another request renewed the cache past our window).
           const freshCache = readCacheStatus(freshUsage.promptCache, freshNow)
-          if (!freshCache.isWarm || !freshCache.isExpiringSoon) return
+          if (!freshCache.isWarm || !freshCache.isExpiringSoon || freshUsage.promptCache?.ttl !== '1h') return
           const thresholds = thresholdsFromUsage(limits, freshUsage)
           const idle = shouldIdlePreCompact({
             currentMark,

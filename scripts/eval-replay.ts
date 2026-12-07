@@ -1103,8 +1103,9 @@ function simulateDynamic(
           pendingMissedBoundarySteps = 0
         }
         // Idle cache-expiry pre-compaction (`$.clock.after(expiresAt - 120_000)`):
-        // If the session sits idle until 2 minutes before cache expiry, the timer fires while the cache is still warm!
-        if (nextTurnGapMs >= Math.max(60_000, prevTtlMs - 120_000)) {
+        // If the session sits idle until 2 minutes before cache expiry, the timer fires while the cache is still warm.
+        // Only on a 1-hour cache, as in `armIdleCacheTimer`.
+        if (prevTtlMs >= 3_600_000 && nextTurnGapMs >= prevTtlMs - 120_000) {
           const idle = shouldIdlePreCompact({
             currentMark,
             state: dyn,
