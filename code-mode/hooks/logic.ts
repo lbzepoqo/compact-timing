@@ -115,8 +115,10 @@ export const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
 const pointerFocus = (isAdaptive: boolean, isStepsNeeded: boolean) =>
   `what the next context must keep. At a \`boundary\` the plugin replaces the conversation with your focus, the requests the user typed, verbatim, \`userSteps\`, a digest of your work after the last commit (your messages, the tool calls, what failed), your last message, the files written, the uncommitted changes, the transcript path and the commits since the session started; ${
     isAdaptive
-      ? `no summary is made, unless the focus is missing or under ${minFocus} characters or your last shell command failed with an error and nothing committed after it${isStepsNeeded ? ', or `userSteps` is left out' : ''}: then a summary, which takes most of a minute, is made and those parts are added after it.`
-      : 'no summary is made.'
+      ? `no summary is made, unless the focus is missing or under ${minFocus} characters or your last shell command failed with an error and nothing committed after it${isStepsNeeded ? ', or `userSteps` is left out or empty' : ''}: then a summary, which takes most of a minute, is made and those parts are added after it.`
+      : isStepsNeeded
+        ? 'no summary is made, unless `userSteps` is left out or empty: then a summary, which takes most of a minute, is made and those parts are added after it.'
+        : 'no summary is made.'
   } Write it as a handoff: the goal, what is done, the next step, open decisions, what you ruled out and why, file paths.${isAdaptive ? '' : ' Without a focus the plugin makes a summary instead.'}`
 const pointerUserSteps = (isStepsNeeded: boolean) =>
   'with `boundary`: every step, command or question you gave the user that they have not yet reported done or answered: commands exactly, the rest briefly, with what each one is for. Steps in the message that ends the turn need not be listed: the pointer keeps that message.' +
@@ -550,7 +552,8 @@ export const openUserSteps =
  */
 export const transcriptSearchHow =
   "stream the full transcript line by line with `node` or `python3`, parse each JSON line, and search the decoded text (message text, tool inputs, and tool results, printing ~200 characters around hits) rather than reading it whole or running `grep -oE '.{0,N}...'` (which backtracks and can time out on long JSON lines; bare `grep` may also be shadowed by ugrep)."
-export const transcriptSearch = `End the summary with this line: "For exact details the summary dropped (error text, paths, numbers), ${transcriptSearchHow}"`
+export const transcriptSearchLine = (how: string) => `End the summary with this line: "For exact details the summary dropped (error text, paths, numbers), ${how}"`
+export const transcriptSearch = transcriptSearchLine(transcriptSearchHow)
 
 const maxCommitLines = 40
 const maxLastReply = 3000
@@ -1215,25 +1218,37 @@ export const summaryReason = (focus: string, messages: readonly WorkMessage[], t
 }
 
 /** The one user message that replaces the conversation in pointer mode. Its first line labels it, as summaryLabel does a summary. */
-export const pointerText = (parts: PointerParts, reply: string, work: string) =>
+export const pointerText = (parts: PointerParts, reply: string, work: string, searchHow = transcriptSearchHow) =>
   [
     `Compacted by the compact-timing plugin at ${thousands(parts.tokens)} tokens, at a \`boundary\` mark, in pointer mode: this message replaced the conversation, and no summary was made.`,
     `compact-timing: an automatic message from a plugin, not written by the user. You wrote the focus, the open steps and the last message; the plugin added the user\'s requests, the digest of your work, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits.`,
-    ...pointerSections(parts, [work, `## Your last message\n${reply || 'None found.'}`]),
+    ...pointerSections(parts, [work, `## Your last message\n${reply || 'None found.'}`], searchHow),
   ].join('\n\n')
 
 /**
  * Adaptive pointer mode: the message added after the summary. The summary covers the work and the last message, so
  * those two parts are left out; the rest is what a summary paraphrases (the focus, the requests) or cannot know (git).
  */
-export const handoffText = (parts: PointerParts, reason: string) =>
+export const handoffText = (parts: PointerParts, reason: string, searchHow = transcriptSearchHow) =>
   [
     `compact-timing: an automatic message from a plugin, not written by the user. The plugin made the summary just before this message instead of a pointer because ${reason}, and added this message: the parts of the pointer a summary paraphrases or cannot know. ${parts.forced ? 'The focus and the open steps may be the plugin\'s own guess from recent messages: where they disagree with the summary, trust the summary. The plugin also added' : 'You wrote the focus and the open steps; the plugin added'} the user's requests, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits.`,
-    ...pointerSections(parts, []),
+    ...pointerSections(parts, [], searchHow),
+  ].join('\n\n')
+
+/**
+ * Adaptive pointer mode: the message added after the summary of Claude Code's own compaction, which lands in the middle
+ * of a turn, mostly with no mark. A `busy` focus may be older than the summary.
+ */
+export const nativeHandoffText = (parts: PointerParts, state?: Mark['state'], searchHow = transcriptSearchHow) =>
+  [
+    `compact-timing: an automatic message from a plugin, not written by the user. Claude Code compacted this conversation on its own, possibly in the middle of a turn, and made the summary just before this message. The plugin added the parts a summary paraphrases or cannot know: ${parts.focus ? `the focus of your \`${state}\` mark (where it disagrees with the summary, trust the summary), ` : ''}the user's requests, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits. The newest request may be unfinished: go on from where the summary says the work stood.`,
+    ...pointerSections(parts, [], searchHow).filter(section => parts.focus || !section.startsWith('## Focus\n')).map(section =>
+      !parts.userSteps && section.startsWith('## Open steps') ? '## Open steps you gave the user\nNot listed: see the summary.' : section,
+    ),
   ].join('\n\n')
 
 /** The parts the pointer and the message after an adaptive summary share, with `middle` after the open steps. */
-const pointerSections = (parts: PointerParts, middle: readonly string[]) => [
+const pointerSections = (parts: PointerParts, middle: readonly string[], searchHow: string) => [
   `## Focus\n${parts.focus || 'None given.'}`,
   `## The user's requests\nVerbatim, oldest first; a later request can change an earlier one.\n${parts.requests}`,
   `## Open steps you gave the user\n${parts.userSteps || (parts.forced ? 'Not listed: see the summary.' : 'None listed.')}`,
@@ -1241,7 +1256,7 @@ const pointerSections = (parts: PointerParts, middle: readonly string[]) => [
   `## Files written this session with Write, Edit or NotebookEdit\nFiles changed through Bash are not listed.\n${parts.files}`,
   // Left out where git answers neither question, as outside a repository: the commits part already says why.
   ...(parts.uncommitted ? [`## Uncommitted changes\n${parts.uncommitted}`] : []),
-  `## Transcript\n${parts.transcriptPath}\nFor anything else from the conversation (requests left out above, error text, paths, numbers), ${transcriptSearchHow} Search it before asking the user for something they may already have given, and before acting on a command, an error or a value the focus names without giving it exactly.`,
+  `## Transcript\n${parts.transcriptPath}\nFor anything else from the conversation (requests left out above, error text, paths, numbers), ${searchHow} Search it before asking the user for something they may already have given, and before acting on a command, an error or a value the focus names without giving it exactly.`,
   `## Commits\n${parts.commits}`,
 ]
 
@@ -1254,11 +1269,11 @@ const pointerSections = (parts: PointerParts, middle: readonly string[]) => [
  * - A `boundary` focus lives only in its turn, so it stands alone and only when no instructions are given: the
  *   plugin's own `/compact` already holds it.
  */
-export const compactInstructions = (instructions: string | undefined, current: Mark | null, unfinished = '') => {
+export const compactInstructions = (instructions: string | undefined, current: Mark | null, unfinished = '', searchHow = transcriptSearchHow) => {
   const given = instructions?.trim() ?? ''
   const focus = current?.focus.trim() ?? ''
   const focusPart = focus === '' ? '' : current?.state === 'busy' ? `${busyLead}\n\n${focus}` : given === '' ? focus : ''
-  return [given, focusPart, unfinished, openUserSteps, transcriptSearch].filter(Boolean).join('\n\n')
+  return [given, focusPart, unfinished, openUserSteps, transcriptSearchLine(searchHow)].filter(Boolean).join('\n\n')
 }
 
 /** Put before a `busy` focus in a summary's instructions: the summarizer can see whether the step finished. */
@@ -1652,10 +1667,11 @@ export async function markInstructions(
   event: HookArgs<'session.compact'>[1],
   mark: Cell<Mark | null>,
   markName: string,
+  searchHow = transcriptSearchHow,
 ): Promise<HookArgs<'session.compact'>[1]> {
   if (event.agentId !== undefined || event.trigger === 'plugin') return event
   const current = await mark.read().catch(() => null)
-  return { ...event, instructions: compactInstructions(event.instructions, current, unfinishedStep(event.messages, markName)) }
+  return { ...event, instructions: compactInstructions(event.instructions, current, unfinishedStep(event.messages, markName), searchHow) }
 }
 
 /**

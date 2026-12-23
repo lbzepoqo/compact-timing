@@ -36,7 +36,7 @@ const answer = async (method: string, params: { protocolVersion?: string; argume
     const query = String(params.arguments?.query ?? '')
     const startedAt = performance.now()
     const text = await searchTranscript(runProcess, root, transcript, query)
-    appendFileSync(log, `${JSON.stringify({ query, ms: Math.round(performance.now() - startedAt), text })}\n`)
+    appendFileSync(log, `${JSON.stringify({ query, ms: Math.round(performance.now() - startedAt) })}\n`)
     return { content: [{ type: 'text', text }] }
   }
   return {}

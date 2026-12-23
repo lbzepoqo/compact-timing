@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { handoffText, recallHow, transcriptSearchHow, withRecall } from '../hooks/register'
+import { handoffText, recallHow, transcriptSearchHow } from '../hooks/register'
 
 const transcript = '/home/user/.claude/projects/repo/0b8e.jsonl'
 const recallTool = 'mcp__compact-timing__recall'
@@ -69,7 +69,7 @@ test('recall off: no tool, and its name is left to others', { options: { recallT
 
 test('a handoff names recall in place of the search script', () => {
   const parts = { tokens: 1, focus: 'f', userSteps: '', requests: '- r', files: 'none', uncommitted: '', transcriptPath: transcript, commits: 'none' }
-  const text = withRecall(handoffText(parts, 'x'), recallTool)
+  const text = handoffText(parts, 'x', recallHow(recallTool))
   expect(text).toContain(recallHow(recallTool))
   expect(text).not.toContain(transcriptSearchHow)
 })

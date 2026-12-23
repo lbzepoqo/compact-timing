@@ -1,5 +1,4 @@
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
-import { transcriptSearchHow } from '../code-mode/hooks/logic'
 
 // The `recall` tool: searches this session's own transcript for what a compaction dropped. The search itself runs in a
 // process of its own (`recall-search.mjs`).
@@ -21,8 +20,6 @@ export const recallSchema = {
 
 /** What a handoff says about finding the rest, in place of telling the model to write its own search script. */
 export const recallHow = (toolName: string) => `call the \`${toolName}\` tool with a few distinctive words from what you need, once per subject.`
-/** A text of the plugin with its transcript search advice pointed at the `recall` tool. */
-export const withRecall = (text: string, toolName: string) => text.replaceAll(transcriptSearchHow, () => recallHow(toolName))
 
 const searchTimeout = 20_000
 type Run = (argv: readonly string[], init?: ProcessRunInit) => Promise<ProcessRunResult>

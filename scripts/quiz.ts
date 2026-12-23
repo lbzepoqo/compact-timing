@@ -36,7 +36,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { handoffText, pointerText, type PointerParts } from '../code-mode/hooks/logic'
-import { withRecall } from '../hooks/recall'
+import { recallHow } from '../hooks/recall'
 
 const args = process.argv.slice(2)
 const command = args[0]?.startsWith('--') || !args[0] ? 'run' : args[0]
@@ -88,10 +88,13 @@ const optionalTitles: Title[] = ['work', 'uncommitted']
 /** Takes a stored pointer apart into what `pointerText` was given. */
 export const partsOf = (pointer: string, tokens: number): { parts: PointerParts; reply: string; work: string } => {
   const starts: { title: Title; at: number }[] = []
-  // Each heading is looked for after the last one: a focus can hold headings of its own.
   let from = 0
   for (const title of Object.keys(titles) as Title[]) {
-    const at = pointer.indexOf(`\n\n## ${titles[title]}`, from)
+    const heading = `\n\n## ${titles[title]}`
+    const at = pointer.indexOf(heading, from)
+    // A focus or a message that quotes the plugin's own heading leaves no way to tell where the part ends.
+    if (at >= 0 && (pointer.indexOf(heading) !== at || pointer.indexOf(heading, at + 1) >= 0))
+      throw new Error(`the stored pointer has more than one "${titles[title]}" heading`)
     if (at < 0) {
       if (optionalTitles.includes(title)) continue
       throw new Error(`the stored pointer has no "${titles[title]}" part`)
@@ -122,17 +125,17 @@ export const partsOf = (pointer: string, tokens: number): { parts: PointerParts;
 }
 
 type Arm = { name: string; hasRecall: boolean; handoff: (item: Case) => string }
-const pointerOf = (item: Case) => {
+const pointerOf = (item: Case, searchHow?: string) => {
   const { parts, reply, work } = partsOf(item.pointer, item.pre)
-  return pointerText(parts, reply, work)
+  return pointerText(parts, reply, work, searchHow)
 }
-const summaryAndParts = (item: Case) => `${item.summary}\n\n${handoffText(partsOf(item.pointer, item.pre).parts, 'the quiz asks for one')}`
+const summaryAndParts = (item: Case, searchHow?: string) => `${item.summary}\n\n${handoffText(partsOf(item.pointer, item.pre).parts, 'the quiz asks for one', searchHow)}`
 const arms: Arm[] = [
-  { name: 'pointer', hasRecall: false, handoff: pointerOf },
+  { name: 'pointer', hasRecall: false, handoff: item => pointerOf(item) },
   { name: 'summary', hasRecall: false, handoff: item => item.summary },
-  { name: 'summary+parts', hasRecall: false, handoff: summaryAndParts },
-  { name: 'pointer+recall', hasRecall: true, handoff: item => withRecall(pointerOf(item), recallTool) },
-  { name: 'summary+parts+recall', hasRecall: true, handoff: item => withRecall(summaryAndParts(item), recallTool) },
+  { name: 'summary+parts', hasRecall: false, handoff: item => summaryAndParts(item) },
+  { name: 'pointer+recall', hasRecall: true, handoff: item => pointerOf(item, recallHow(recallTool)) },
+  { name: 'summary+parts+recall', hasRecall: true, handoff: item => summaryAndParts(item, recallHow(recallTool)) },
 ]
 
 // --- Model calls ---

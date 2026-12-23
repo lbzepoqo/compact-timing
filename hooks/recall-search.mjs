@@ -53,8 +53,18 @@ const countOf = (text, term) => {
   return count
 }
 
-/** Cuts a text into passages at line ends, or inside a line that is longer than a passage. */
-const passagesOf = text => {
+/** Lower case at the same length, so a place in it is the same place in the text ("İ" grows when it is lowered). */
+const lowered = text => {
+  const lower = text.toLowerCase()
+  if (lower.length === text.length) return lower
+  return Array.from(text, character => (character.toLowerCase().length === character.length ? character.toLowerCase() : character)).join('')
+}
+
+/**
+ * Cuts a text into passages at line ends, or inside a line that is longer than a passage. A search term that stands
+ * across the cut stays whole in the first passage, and so does a character of two code units.
+ */
+const passagesOf = (text, lower, terms) => {
   const passages = []
   let start = 0
   while (start < text.length) {
@@ -64,8 +74,15 @@ const passagesOf = text => {
       const wordEnd = text.lastIndexOf(' ', end)
       if (lineEnd > start + passageLength / 3) end = lineEnd + 1
       else if (wordEnd > start + passageLength / 3) end = wordEnd + 1
+      const cut = end
+      for (const term of terms) {
+        const from = Math.max(start, cut - term.length + 1)
+        const at = lower.slice(from, cut + term.length - 1).indexOf(term)
+        if (at >= 0) end = Math.max(end, from + at + term.length)
+      }
+      if (/[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end] ?? '')) end += 1
     }
-    passages.push(text.slice(start, end))
+    passages.push([start, end])
     start = end
   }
   return passages
@@ -152,16 +169,16 @@ async function search(path, query) {
     for (const [kind, who, text] of blocksOf(row, calls)) {
       if (!text) continue
       blockCount += 1
-      const lower = text.toLowerCase()
+      const lower = lowered(text)
       if (!terms.some(term => lower.includes(term))) {
         passageCount += Math.ceil(text.length / passageLength)
         continue
       }
-      for (const passage of passagesOf(text)) {
+      for (const [start, end] of passagesOf(text, lower, terms)) {
         passageCount += 1
-        const lowerPassage = passage.toLowerCase()
+        const lowerPassage = lower.slice(start, end)
         const counts = terms.map(term => countOf(lowerPassage, term))
-        if (counts.some(count => count > 0)) found.push({ kind, who, at: row.timestamp, block: blockCount, order: found.length, passage, counts })
+        if (counts.some(count => count > 0)) found.push({ kind, who, at: row.timestamp, block: blockCount, order: found.length, passage: text.slice(start, end), counts })
       }
     }
   }
@@ -194,7 +211,8 @@ async function search(path, query) {
     if (seen.has(key) || used >= maxPerBlock) continue
     const time = typeof item.at === 'string' ? `${item.at.slice(0, 16).replace('T', ' ')} UTC` : 'time unknown'
     const excerpt = `[${time}] ${item.who}:\n${item.passage.trim().replace(/^/gm, '> ')}`
-    if (length + excerpt.length > maxOutput) break
+    // The best match is shown whatever its size: a long quoted phrase can make a passage of any length.
+    if (excerpts.length > 0 && length + excerpt.length > maxOutput) break
     seen.add(key)
     perBlock.set(item.block, used + 1)
     excerpts.push(excerpt)

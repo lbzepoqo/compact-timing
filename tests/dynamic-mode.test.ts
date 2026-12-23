@@ -112,6 +112,19 @@ test('effectiveThresholds adapts to 200k, 400k, and tool-bloat windows while sta
   expect(tCustom50.floorTokens).toBe(50_000)
   expect(tCustom50.softTokens).toBe(80_000)
 
+  // A smaller `autoCompactWindow` on a large model cuts long turns only: the boundaries stay where they were.
+  const t300 = effectiveThresholds(limits, { window: 1_000_000, autoCompactThreshold: 267_000 })
+  checkLadder(t300)
+  expect(t300.floorTokens).toBe(120_000)
+  expect(t300.coldBoundaryTokens).toBe(180_000)
+  expect(t300.warmBoundaryTokens).toBe(200_000)
+  expect(t300.nudgeTokens).toBe(213_600)
+  expect(t300.softTokens).toBe(240_300)
+  // One below the boundaries brings them down under it.
+  const t150 = effectiveThresholds(limits, { window: 1_000_000, autoCompactThreshold: 150_000 })
+  checkLadder(t150)
+  expect(t150.softTokens).toBeLessThan(150_000)
+
   const bloated200 = effectiveThresholds(limits, {
     window: 200_000,
     breakdown: {
@@ -365,6 +378,7 @@ function dynamicWorld(
     forkReply?: string
     env?: Record<string, string | undefined>
     failEnvGet?: boolean
+    onEnvGet?: () => Promise<void>
   },
 ) {
   const seen = {
@@ -385,7 +399,10 @@ function dynamicWorld(
   if (opts.failEnvGet) {
     on('env.get', () => ({ deny: 'env unavailable' }) as never)
   } else {
-    on('env.get', (_, e) => ({ value: opts.env?.[e.name] }) as never)
+    on('env.get', async (_, e) => {
+      await opts.onEnvGet?.()
+      return { value: opts.env?.[e.name] } as never
+    })
   }
   on('session.usage', () => {
     const cacheVal = typeof opts.promptCache === 'function' ? opts.promptCache() : opts.promptCache
@@ -744,6 +761,28 @@ test('regression: a delegated T3CODE_THREAD_ID blocks the resume, also with no s
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(1)
   expect(seen.submittedPrompts).toHaveLength(0)
+})
+
+test('dynamic mode: a prompt sent just before the automatic resume cancels it', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const messages = [msg('user', 'Task 1', 'h0'), msg('assistant', 'Done', 'h1')]
+  let isSent = false
+  // The resume reads the thread id after its first check for a new prompt; the prompt lands in that read.
+  const seen = dynamicWorld(on, $, {
+    tokens: 210_000,
+    messages,
+    onEnvGet: async () => {
+      if (isSent || seen.compactedMessages.length === 0) return
+      isSent = true
+      await $.prompt.submit({ text: 'Do something else', wait: false, origin: { kind: 'composer' } } as never)
+    },
+  })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'boundary', focus: 'Next step', resume: true, tool_use_id: 'm1' } as never)
+  await finishTurn($)
+  // The resume is not awaited, so give one the time to arrive.
+  for (let step = 0; step < 1000; step++) await null
+  expect(isSent).toBe(true)
+  expect(seen.submittedPrompts).toEqual(['Do something else'])
 })
 
 test('regression: read-only shell commands never clear recentFailure, and echo git commit under busy never creates a commit boundary', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {

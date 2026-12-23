@@ -149,20 +149,25 @@ export const effectiveThresholds = (
         : Math.max(limits.softTokens + 100_000, 400_000)
 
   const ceiling = Math.max(120_000, inferredCeiling)
+  // The timing limits scale with the model's own window, not with a smaller `autoCompactWindow` the user chose: that one
+  // only cuts a turn that never ends, and lowering it must not bring every boundary down with it. They stay below it.
+  const modelWindow = windowOrCeiling?.window
+  const scale = modelWindow && modelWindow > 0 ? Math.max(ceiling, Math.min(Math.round(modelWindow * 0.8), Math.max(limits.softTokens + 100_000, 400_000))) : ceiling
+  const below = (share: number, tokens: number) => Math.min(tokens, Math.round(ceiling * share))
   const bloatFactor = hasToolResultBloat(windowOrCeiling?.breakdown) ? 0.9 : 1.0
   const baseTokens = windowOrCeiling?.baseTokens ?? 35_000
 
   // Keep dynamic thresholds safely above the ~100k early-compaction churn zone on 400k+ windows
   // while scaling down proportionally on 200k windows and staying bounded by the user's limits.
-  const scaledFloor = Math.min(absoluteFloorTokens, Math.round(ceiling * 0.4))
-  const floorTokens = Math.min(
+  const scaledFloor = Math.min(absoluteFloorTokens, Math.round(scale * 0.4))
+  const floorTokens = below(0.45, Math.min(
     limits.boundaryTokens,
-    Math.max(scaledFloor, Math.min(baseTokens + 40_000, Math.round(ceiling * 0.4)), Math.round(ceiling * 0.3)),
-  )
-  const coldBoundaryTokens = Math.max(floorTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.45 * bloatFactor)))
-  const warmBoundaryTokens = Math.max(coldBoundaryTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.5 * bloatFactor)))
-  const softTokens = Math.max(warmBoundaryTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.75)))
-  const nudgeTokens = Math.max(warmBoundaryTokens, Math.min(softTokens, Math.round(ceiling * 0.7 * bloatFactor)))
+    Math.max(scaledFloor, Math.min(baseTokens + 40_000, Math.round(scale * 0.4)), Math.round(scale * 0.3)),
+  ))
+  const coldBoundaryTokens = Math.max(floorTokens, below(0.675, Math.min(limits.boundaryTokens, Math.round(scale * 0.45 * bloatFactor))))
+  const warmBoundaryTokens = Math.max(coldBoundaryTokens, below(0.75, Math.min(limits.boundaryTokens, Math.round(scale * 0.5 * bloatFactor))))
+  const softTokens = Math.max(warmBoundaryTokens, below(0.9, Math.min(limits.softTokens, Math.round(scale * 0.75))))
+  const nudgeTokens = Math.max(warmBoundaryTokens, Math.min(softTokens, below(0.8, Math.round(scale * 0.7 * bloatFactor))))
 
   return {
     ceiling,
@@ -1437,7 +1442,9 @@ async function executeDynamicCompact(
     return
   }
   let count = 0
-  await cells.resumes.update(previous => (count = previous + 1))
+  // A new prompt set the count back to 0 and goes on with its own request, so it is not counted up again.
+  await cells.resumes.update(previous => (opts.hasNewPrompt() ? previous : (count = previous + 1)))
+  if (opts.hasNewPrompt()) return
   if (count > maxResumes) {
     report($, `${plugin}: stopped after ${maxResumes} automatic resumes in a row; type "continue" to go on`)
     return
@@ -1528,7 +1535,8 @@ export async function compactDynamicAtTurnEnd(
       }))
       .catch(() => undefined)
 
-    if (decision.action === 'none' || tokens === undefined || !usage) return
+    // A new prompt also saves the handoff call and the git reads, since `/compact` would be dropped anyway.
+    if (decision.action === 'none' || tokens === undefined || !usage || hasNewPrompt()) return
 
     let effectiveMark = decision.effectiveMark
     let hasVerifiedUserSteps = decision.hasVerifiedUserSteps === true

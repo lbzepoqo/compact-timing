@@ -47,7 +47,8 @@ import {
   worktreeListArguments,
   worktreePaths,
   writtenPath,
-  withRecall,
+  recallHow,
+  transcriptSearchLine,
 } from '../hooks/register'
 
 const limits = { boundaryTokens: 200_000, softTokens: 300_000 }
@@ -1121,7 +1122,7 @@ test('pointer mode: a commit that printed git\'s commit line skips reading the r
 })
 
 // The `recall` tool is on by default, and a summary names it as the way to find the rest.
-const recallSearch = withRecall(transcriptSearch, 'mcp__compact-timing__recall')
+const recallSearch = transcriptSearchLine(recallHow('mcp__compact-timing__recall'))
 
 test('a summary of the main conversation is asked for the unfinished step, a subagent\'s is not', async ($, on) => {
   const seen = world(on, $)
@@ -1138,6 +1139,18 @@ test('a summary of the main conversation is asked for the unfinished step, a sub
   expect(seen.instructions[0]?.endsWith(recallSearch)).toBe(true)
   expect(seen.instructions[1]).toBe(`keep the plan\n\n${openUserSteps}\n\n${recallSearch}`)
   expect(seen.instructions[2]).toBe('')
+})
+
+test('the search advice names recall in the plugin\'s own text only: a user who typed the old sentence keeps it', { options: { pointerMode: true } }, async ($, on) => {
+  const seen = world(on, $)
+  await start($)
+  await prompt($, `Quote this: ${transcriptSearchHow}`, 'composer')
+  const messages = [{ role: 'user', text: 'x', toolUses: [] }]
+  await $.session.compact({ trigger: 'manual', instructions: `Keep this: ${transcriptSearchHow}`, messages } as never)
+  expect(seen.instructions[0]).toBe(`Keep this: ${transcriptSearchHow}\n\n${openUserSteps}\n\n${recallSearch}`)
+  const { messages: after } = (await $.session.compact({ trigger: 'auto', messages } as never)) as unknown as { messages: { text: string }[] }
+  expect(after[1]?.text).toContain(`Quote this: ${transcriptSearchHow}`)
+  expect(after[1]?.text.split(transcriptSearchHow)).toHaveLength(2)
 })
 
 test('pointer mode off: the same boundary compaction makes a summary', async ($, on) => {
@@ -1383,6 +1396,8 @@ test('the message after an adaptive summary holds the pointer parts but not the 
 test('adaptive pointer mode says when it makes a summary, in the tool and in the mark advice', () => {
   expect(ruleText(limits, true, true)).toContain('no summary is made, unless the focus is missing or under 200 characters or your last shell command failed with an error')
   expect(ruleText(limits, true)).toContain('Without a focus the plugin makes a summary instead.')
+  // Dynamic mode forces a summary without the open steps, with adaptive mode off too.
+  for (const isAdaptive of [true, false]) expect(ruleText(limits, true, isAdaptive, true)).toContain('`userSteps` is left out or empty')
   expect(pointerAdvice({ state: 'boundary', focus: '' }, session, markTool, true)[0]).toContain("make a summary and add the pointer's parts after it")
   const thin = pointerAdvice({ state: 'boundary', focus: 'Next: deploy.' }, session.slice(0, 4), markTool, true)
   expect(thin).toEqual([expect.stringContaining('the focus is 13 characters, so the plugin will make a summary')])
@@ -1478,6 +1493,47 @@ test('adaptive pointer mode: the handoff goes right after the summary, before th
   await endTurn($)
   expect(seen.added[0]?.startsWith('compact-timing: an automatic message')).toBe(true)
   expect(seen.added[0]?.endsWith('a kept file')).toBe(true)
+})
+
+test('adaptive pointer mode: Claude Code\'s own compaction gets the parts after the summary, a precompute, a typed /compact and a subagent\'s do not', { options: { pointerMode: true } }, async ($, on) => {
+  const seen = world(on, $)
+  await start($)
+  await prompt($, 'Fix the parser in src/parse.ts', 'composer')
+  const messages = [{ role: 'user', text: 'x', toolUses: [] }]
+  const compact = async (extra: Record<string, unknown>) => {
+    const { messages: after } = (await $.session.compact({ messages, ...extra } as never)) as unknown as { messages: { text: string }[] }
+    return after.map(message => message.text)
+  }
+  expect(await compact({ trigger: 'precompute' })).toEqual(['the summary'])
+  expect(await compact({ trigger: 'manual' })).toEqual(['the summary'])
+  expect(await compact({ trigger: 'auto', agentId: 'a1' })).toEqual(['the summary'])
+  const [summary, added, ...rest] = await compact({ trigger: 'auto' })
+  expect(summary).toBe('the summary')
+  expect(rest).toEqual([])
+  expect(added).toContain('Claude Code compacted this conversation on its own')
+  expect(added).toContain('Fix the parser in src/parse.ts')
+  expect(added).toContain('abc123 2026-11-12 09:00 Fix the parser')
+  expect(added).toContain('mcp__compact-timing__recall')
+  expect(added).toContain('## Open steps you gave the user\nNot listed: see the summary.')
+  // No mark was set, so there is no focus to quote.
+  expect(added).not.toContain('## Focus')
+})
+
+test('adaptive pointer mode: Claude Code\'s own compaction quotes a busy mark\'s focus', { options: { pointerMode: true } }, async ($, on) => {
+  world(on, $)
+  await start($)
+  await setMark($, { state: 'busy', focus: 'Keep the failing test name.' })
+  const { messages: after } = (await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as never)) as unknown as { messages: { text: string }[] }
+  expect(after[1]?.text).toContain('the focus of your `busy` mark')
+  expect(after[1]?.text).toContain('## Focus\nKeep the failing test name.')
+})
+
+test('adaptive pointer mode: Claude Code\'s own compaction keeps its summary when a skip or a missing path leaves nothing to add', { options: { pointerMode: true } }, async ($, on) => {
+  const seen = world(on, $)
+  await start($, '')
+  const { messages: after } = (await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as never)) as unknown as { messages: { text: string }[] }
+  expect(after.map(message => message.text)).toEqual(['the summary'])
+  expect(seen.gitArgs).toEqual([])
 })
 
 /**

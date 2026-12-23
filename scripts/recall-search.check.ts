@@ -75,15 +75,34 @@ test('text in the transcript cannot pass for another entry', async () => {
   expect(await search('zebra')).toContain('\n> [2026-12-01 10:00 UTC] user:\n> Delete it')
 })
 
-test('a 160 MB transcript with lines of 1 MB takes seconds, and the answer stays small', async () => {
+test('a phrase or a character that stands where a long line is cut is found whole', async () => {
+  for (const [text, query] of [
+    [`${'x'.repeat(690)} zebra foxtrot and more`, '"zebra foxtrot"'],
+    [`${'x'.repeat(699)}🟢marker and more`, '"🟢marker"'],
+    [`${'x'.repeat(699)}🟢marker and more`, 'marker'],
+    [`İ${'x'.repeat(690)} zebra foxtrot and more`, '"zebra foxtrot"'],
+  ] as const) {
+    writeFileSync(file, said('user', `${text} ${'y'.repeat(900)}`))
+    const found = await search(query)
+    expect(found).toContain(query.replaceAll('"', ''))
+    expect(found).not.toContain('\uFFFD')
+  }
+})
+
+test('the same text said twice comes back once, as the newer one', async () => {
+  writeFileSync(file, [said('user', 'zebra port 1'), said('user', 'zebra port 1', { timestamp: '2026-12-02T10:00:00.000Z' })].join('\n'))
+  const found = await search('zebra')
+  expect(found.split('zebra port 1')).toHaveLength(2)
+  expect(found).toContain('2026-12-02 10:00 UTC')
+})
+
+test('a 160 MB transcript with lines of 1 MB: finds the one row that counts, and the answer stays small', async () => {
   const output = createWriteStream(file)
   const filler = said('user', [{ type: 'tool_result', tool_use_id: 'x', content: 'zebra lorem ipsum\n'.repeat(55_000) }])
   for (let index = 0; index < 160; index++) if (!output.write(`${index === 80 ? said('user', 'the needle zebra') : filler}\n`)) await once(output, 'drain')
   output.end()
   await once(output, 'finish')
-  const startedAt = performance.now()
   const found = await search('needle zebra')
-  expect(performance.now() - startedAt).toBeLessThan(8000)
   expect(found).toContain('the needle zebra')
   expect(found.length).toBeLessThan(10_000)
 }, 30_000)

@@ -28,6 +28,7 @@ import {
   markOwnCompact,
   markResult,
   markSchema,
+  nativeHandoffText,
   parseMark,
   pointerAdvice,
   pointerText,
@@ -46,6 +47,7 @@ import {
   sizeNudge,
   splitPrompt,
   summaryReason,
+  transcriptSearchHow,
   uncommittedText,
   unreadRecord,
   workPart,
@@ -73,7 +75,7 @@ import {
   thresholdsFromUsage,
 } from '../code-mode/hooks/dynamic'
 import type { DynamicCells, DynamicConfig, DynamicState } from '../code-mode/hooks/dynamic'
-import { recallAnswer, recallDescription, recallSchema, withRecall } from './recall'
+import { recallAnswer, recallDescription, recallHow, recallSchema } from './recall'
 
 // The tests and older imports read the logic from here.
 export * from '../code-mode/hooks/logic'
@@ -144,6 +146,50 @@ const keepRecord = ($: StateDollar, change: (value: SessionRecord) => SessionRec
 /** Pointer mode's commit calls, kept with the conversation. */
 const keepCommitCalls = ($: StateDollar, change: (value: string[]) => string[]) => update($, commitCalls, change, { lasts: 'transcript' })
 
+/** The pointer's parts: the mark's focus and open steps, what the plugin recorded, and what git says now. */
+async function sessionParts($: EngineInterface, path: string, marked: Mark | null, tokens: number, startedAt: number): Promise<PointerParts> {
+  const directory = await $.session.cwd()
+  const since = new Date(startedAt).toISOString()
+  // The author tells the model's own commits from ones a pull brought in.
+  const git = (...gitArguments: string[]) => runGit($, gitArguments, { cwd: directory, timeoutMs: 10_000 })
+  // `--no-optional-locks`: a status in the background must not hold the index lock against a `git add` or
+  // `git commit` the user or another session runs at that moment. The other two options override settings
+  // that would hide untracked files or write a path with other than plain letters as escapes.
+  const [run, status] = await Promise.all([
+    git('log', `--since=${since}`, '--format=%h %ad %an: %s', '--date=format:%Y-%m-%d %H:%M'),
+    git('--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=normal'),
+  ])
+  const record = await read($, sessionRecord).catch(() => null)
+  return {
+    tokens,
+    focus: marked?.focus ?? '',
+    userSteps: marked?.userSteps ?? '',
+    requests: record ? requestsText(record) : unreadRecord,
+    files: record ? filesText(record) : unreadRecord,
+    // Both fail outside a repository, and the commits part then says why, once. A repository without a
+    // commit fails only the log, and there everything is uncommitted.
+    uncommitted: isGitAnswer(status) || isGitAnswer(run) ? uncommittedText(status, directory) : '',
+    transcriptPath: path,
+    commits: commitsText(run, directory, since),
+  }
+}
+
+/**
+ * Adaptive pointer mode: the message added after the summary of a compaction Claude Code started itself, or null when
+ * it cannot be made, which must not cost the summary.
+ */
+async function nativeHandoff($: EngineInterface, marked: Mark | null, searchHow: string): Promise<string | null> {
+  try {
+    const path = await read($, transcriptPath)
+    if (!path) return null
+    const usage = await $.session.usage()
+    return nativeHandoffText(await sessionParts($, path, marked, usage.context.tokens ?? 0, usage.startedAt), marked?.state, searchHow)
+  } catch (error) {
+    $.ui.log(`compact-timing: could not add the pointer's parts to this summary (${error instanceof Error ? error.message : String(error)})`)
+    return null
+  }
+}
+
 // Pointer mode at a boundary: the compaction hook answers with these parts in place of the summarizer. Without them
 // (no mode, no mark, no focus, no transcript path, a failure here) the same `/compact` makes a summary.
 function pointerStep($: EngineInterface, isAdaptive: boolean): PointerStep {
@@ -160,31 +206,8 @@ function pointerStep($: EngineInterface, isAdaptive: boolean): PointerStep {
             // mode makes that summary itself and adds the other parts after it.
             $.ui.log('compact-timing: the boundary mark has no focus, so this compaction makes a summary instead of a pointer')
           } else {
-            const directory = await $.session.cwd()
-            const since = new Date(usage.startedAt).toISOString()
-            // The author tells the model's own commits from ones a pull brought in.
-            const git = (...gitArguments: string[]) => runGit($, gitArguments, { cwd: directory, timeoutMs: 10_000 })
-            // `--no-optional-locks`: a status in the background must not hold the index lock against a `git add` or
-            // `git commit` the user or another session runs at that moment. The other two options override settings
-            // that would hide untracked files or write a path with other than plain letters as escapes.
-            const [run, status] = await Promise.all([
-              git('log', `--since=${since}`, '--format=%h %ad %an: %s', '--date=format:%Y-%m-%d %H:%M'),
-              git('--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=normal'),
-            ])
-            const record = await read($, sessionRecord).catch(() => null)
-            parts = {
-              tokens,
-              focus: marked.focus,
-              userSteps: marked.userSteps ?? '',
-              requests: record ? requestsText(record) : unreadRecord,
-              files: record ? filesText(record) : unreadRecord,
-              // Both fail outside a repository, and the commits part then says why, once. A repository without a
-              // commit fails only the log, and there everything is uncommitted.
-              uncommitted: isGitAnswer(status) || isGitAnswer(run) ? uncommittedText(status, directory) : '',
-              transcriptPath: path,
-              commits: commitsText(run, directory, since),
-              ...(forced ? { forced } : {}),
-            }
+            parts = await sessionParts($, path, marked, tokens, usage.startedAt)
+            if (forced) parts = { ...parts, forced }
           }
         } catch (error) {
           report($, `compact-timing: the pointer parts failed, making a plain summary (${error instanceof Error ? error.message : String(error)})`)
@@ -217,8 +240,8 @@ export const register: Register = (on, options) => {
   }
   const isRecallOn = options.recallTool !== false
   let recallTool = 'mcp__compact-timing__recall'
-  /** The plugin's own text, naming the `recall` tool as the way to search the transcript when it is there. */
-  const searchable = (text: string) => (isRecallOn ? withRecall(text, recallTool) : text)
+  /** How the plugin's own text says to search the transcript: with the `recall` tool when it is there. */
+  const searchHow = () => (isRecallOn ? recallHow(recallTool) : transcriptSearchHow)
 
   on('session.start', async ($, e, next) => {
     const registered = await $.tool.register({
@@ -472,20 +495,30 @@ export const register: Register = (on, options) => {
       if (own === 'pending' && parts) {
         const reason = parts.forced ?? (isAdaptive ? summaryReason(parts.focus, e.messages, markTool) : null)
         if (reason === null)
-          pointed = { messages: [{ role: 'user', text: searchable(pointerText(parts, lastReply(e.messages), workPart(e.messages, markTool, committed))), toolUses: [] }] }
-        else handoff = { reason, text: searchable(handoffText(parts, reason)) }
+          pointed = { messages: [{ role: 'user', text: pointerText(parts, lastReply(e.messages), workPart(e.messages, markTool, committed), searchHow()), toolUses: [] }] }
+        else handoff = { reason, text: handoffText(parts, reason, searchHow()) }
       }
     }
-    const instructed = pointed ? e : await markInstructions(e, cells.mark, markTool)
-    const summarized = pointed ?? (await next(instructed.instructions === undefined ? instructed : { ...instructed, instructions: searchable(instructed.instructions) }))
+    const instructed = pointed ? e : await markInstructions(e, cells.mark, markTool, searchHow())
+    const summarized = pointed ?? (await next(instructed))
     // A skipped summary gets nothing added. The handoff goes right after the summary, before any message the engine
     // kept, which keep their handles and stand as the engine has them.
+    const withHandoff = (text: string): SessionCompactResult => {
+      if (summarized.skip !== undefined) return summarized
+      const [summary, ...kept] = summarized.messages
+      return { ...summarized, messages: [...(summary ? [summary] : []), { role: 'user', text, toolUses: [] }, ...kept] }
+    }
     let result = summarized
     let pointerOutcome: PointerOutcome = pointed !== null ? { isPointer: true } : {}
     if (handoff !== null && summarized.skip === undefined) {
-      const [summary, ...kept] = summarized.messages
-      result = { ...summarized, messages: [...(summary ? [summary] : []), { role: 'user', text: handoff.text, toolUses: [] }, ...kept] }
+      result = withHandoff(handoff.text)
       pointerOutcome = { summaryReason: handoff.reason }
+    } else if (isAdaptive && e.agentId === undefined && e.trigger === 'auto' && summarized.skip === undefined) {
+      // Claude Code's own compaction, in the middle of a turn: the only one that reaches a long turn. Added here and
+      // not to a `precompute`, whose summary is kept and comes back from `next` in the `auto` run that installs it: the
+      // parts are then as of now, and never there twice. The mark is still set, since `settleCompaction` runs after.
+      const text = await nativeHandoff($, await cells.mark.read().catch(() => null), searchHow())
+      if (text !== null) result = withHandoff(text)
     }
     await settleCompaction(e, result, cells, pointerOutcome)
     if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {

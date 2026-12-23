@@ -532,7 +532,9 @@ function emptyBucket(): BucketMetrics {
 }
 
 const DEFAULT_LIMITS: Limits = { boundaryTokens: 200_000, softTokens: 300_000 }
-const AUTO_COMPACT_WINDOW = 400_000
+// Where Claude Code compacts on its own (a 300k `autoCompactWindow` cuts near 267k), on a model with a 1M window.
+const AUTO_COMPACT_WINDOW = Number(arg('--auto-window', '400000'))
+const MODEL_WINDOW = 1_000_000
 
 /**
  * Simulates current v0.17.1 compact-timing behavior (pointerMode + adaptivePointer enabled,
@@ -741,6 +743,7 @@ function simulateDynamic(
       }
       const isBloatStart = simTokens - s.baseTokens >= 40_000 && activeToolResultTokens / Math.max(1, simTokens - s.baseTokens) >= 0.55
       const thresholdsStart = effectiveThresholds(DEFAULT_LIMITS, {
+        window: MODEL_WINDOW,
         autoCompactThreshold: AUTO_COMPACT_WINDOW,
         baseTokens: s.baseTokens,
         breakdown: isBloatStart
@@ -921,6 +924,7 @@ function simulateDynamic(
       }
       const isBloatEnd = simTokens - s.baseTokens >= 40_000 && activeToolResultTokens / Math.max(1, simTokens - s.baseTokens) >= 0.55
       const thresholdsEnd = effectiveThresholds(DEFAULT_LIMITS, {
+        window: MODEL_WINDOW,
         autoCompactThreshold: AUTO_COMPACT_WINDOW,
         baseTokens: s.baseTokens,
         breakdown: isBloatEnd
