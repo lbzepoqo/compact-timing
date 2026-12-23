@@ -412,7 +412,10 @@ export const register: Register = (on, options) => {
     return { text: markResult(parsed, tokens, activeLimits, isFromAgent) }
   })
 
+  // Prompts submitted so far, so a turn end that awaits the sidecar or git sees that a new one came in.
+  let promptCount = 0
   on('turn.complete', async ($, e, next) => {
+    const promptsAtEnd = promptCount
     const result = await next(e)
     // A call of this agent that never ran the skill must not be matched to a later one. Read first: most turns leave
     // nothing to clear, and a write each turn is wasted.
@@ -427,7 +430,7 @@ export const register: Register = (on, options) => {
     const run = await read($, script).catch(() => null)
     if (run === null || run.startedAt !== 0 || run.reminded) await update($, script, () => idleScript).catch(() => undefined)
     if (dynamicConfig.dynamicMode) {
-      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), plugin, limits, e.isAborted === true, dynamicConfig)
+      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), plugin, limits, e.isAborted === true, dynamicConfig, () => promptCount !== promptsAtEnd)
     } else {
       await compactAtTurnEnd($, turnCells($), plugin, limits, e.isAborted === true)
     }
@@ -435,6 +438,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    promptCount++
     // Capture causal order synchronously BEFORE any awaited lookup in `promptWithNote`.
     const promptEventAt = dynamicConfig.dynamicMode && isUserPrompt(e) ? captureDynamicEventOrder() : undefined
     return promptWithNote(

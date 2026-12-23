@@ -393,11 +393,14 @@ export const register: Register = (on, options) => {
     return context.length ? { ...result, context: [...(result.context ?? []), ...context] } : result
   })
 
+  // Prompts submitted so far, so a turn end that awaits the sidecar or git sees that a new one came in.
+  let promptCount = 0
   on('turn.complete', async ($, e, next) => {
+    const promptsAtEnd = promptCount
     const result = await next(e)
     if (e.agentId !== undefined) return result
     if (dynamicConfig.dynamicMode) {
-      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), 'compact-timing', limits, e.isAborted === true, dynamicConfig, isPointerMode ? pointerStep($, isAdaptive) : undefined)
+      await compactDynamicAtTurnEnd($, turnCells($), dynCells($), 'compact-timing', limits, e.isAborted === true, dynamicConfig, () => promptCount !== promptsAtEnd, isPointerMode ? pointerStep($, isAdaptive) : undefined)
     } else {
       await compactAtTurnEnd($, turnCells($), 'compact-timing', limits, e.isAborted === true, isPointerMode ? pointerStep($, isAdaptive) : undefined)
     }
@@ -406,6 +409,7 @@ export const register: Register = (on, options) => {
 
   // Pointer mode records each request the user typed, for the pointer to quote, and the newest message the host sent.
   on('prompt.submit', async ($, e, next) => {
+    promptCount++
     // Capture causal order synchronously BEFORE any awaited lookup in `promptWithNote`.
     const promptEventAt = dynamicConfig.dynamicMode && isUserPrompt(e) ? captureDynamicEventOrder() : undefined
     return promptWithNote($, e, next, turnCells($), limits, isContextNoteOn, markTool, async () => {

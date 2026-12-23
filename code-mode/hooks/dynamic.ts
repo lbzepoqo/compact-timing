@@ -1376,7 +1376,7 @@ export async function onDynamicPromptSubmit(
   const boundaryCutoff = cache.isExpiringSoon ? thresholds.coldBoundaryTokens : thresholds.warmBoundaryTokens
   const topicShiftCutoff = verdict.relevance === 'unrelated' ? thresholds.floorTokens : boundaryCutoff
   if ((tokens ?? 0) >= topicShiftCutoff) {
-    return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is marked for compaction at turn end.`
+    return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. This conversation is marked for compaction at turn end.`
   }
   return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Below the ${thousands(topicShiftCutoff)} compaction threshold, so nothing will compact unless this turn reaches it.`
 }
@@ -1397,6 +1397,7 @@ async function executeDynamicCompact(
     reason: string
     resume: boolean
     forceSummary: boolean
+    hasNewPrompt: () => boolean
     pointerStep?: PointerStep
   },
 ): Promise<void> {
@@ -1407,6 +1408,8 @@ async function executeDynamicCompact(
   let outcome: OwnCompact = null
   try {
     await cells.ownCompact.update((): OwnCompact => null)
+    // `/compact` would run after the new prompt's turn, or take the prompt with it.
+    if (opts.hasNewPrompt()) return
     $.ui.toast(`${plugin}: compacting at ${thousands(opts.tokens)} tokens (${opts.reason})${isResumeShown ? ', then resuming' : ''}`)
     await $.command.run({ command: 'compact', args: dynamicCompactArgs(opts.effectiveMark, opts.tokens, opts.reason) })
   } finally {
@@ -1428,7 +1431,7 @@ async function executeDynamicCompact(
   const summaryWhy = typeof settled === 'object' ? settled?.summaryReason : undefined
   if (opts.pointerStep && summaryWhy) $.ui.log(`${plugin}: pointer mode made a summary and added the pointer's parts after it, because ${summaryWhy}`)
   else if (opts.pointerStep && isPrepared && !isPointer) $.ui.log(`${plugin}: pointer mode fell back to a summary for this compaction`)
-  if (!opts.resume) return
+  if (!opts.resume || opts.hasNewPrompt()) return
   if (await isAgentOrigin($, cells)) {
     $.ui.log(`${plugin}: no resume, since the request came from another agent, which takes the end of the turn as the answer`)
     return
@@ -1446,6 +1449,7 @@ async function executeDynamicCompact(
 
 /**
  * Dynamic end-of-turn controller: replaces fixed-threshold `compactAtTurnEnd` when `dynamicMode` is on.
+ * `hasNewPrompt` says whether a prompt arrived since the turn ended: its turn decides then, with its own state.
  */
 export async function compactDynamicAtTurnEnd(
   $: EngineInterface,
@@ -1455,6 +1459,7 @@ export async function compactDynamicAtTurnEnd(
   limits: Limits,
   isAborted: boolean,
   config: DynamicConfig,
+  hasNewPrompt: () => boolean,
   pointerStep?: PointerStep,
 ): Promise<void> {
   try {
@@ -1474,6 +1479,13 @@ export async function compactDynamicAtTurnEnd(
         judge = await runHaikuJson($, buildJudgeDigest(cachedMessages), forkJudgeSchema, parseForkJudgeVerdict, 6000)
         dyn = applyJudgeToState(dyn, judge, tokens ?? 0, now)
       }
+    }
+
+    if (hasNewPrompt()) {
+      // The finished turn's `boundary` mark ends with it; a mark the new turn set stays.
+      const ended = JSON.stringify(currentMark)
+      if (currentMark?.state === 'boundary') await cells.mark.update(previous => (JSON.stringify(previous) === ended ? null : previous))
+      return
     }
 
     let decision = dynamicTurnDecision({
@@ -1506,7 +1518,7 @@ export async function compactDynamicAtTurnEnd(
     const lastMsgs = decision.action === 'none' ? cachedMessages ?? (await $.session.messages().catch(() => [] as SessionMessage[])) : []
     const replyKws = lastMsgs.length > 0 ? extractStretchKeywords(lastReply(lastMsgs).slice(-800), 12) : []
     await dynCells.dyn
-      .update(prev => ({
+      .update(prev => hasNewPrompt() ? prev : ({
         ...prev,
         ...(judge ? { lastJudgeAt: dyn.lastJudgeAt, lastJudgeTokens: dyn.lastJudgeTokens, phase: dyn.phase } : {}),
         stretchKeywords: mergeKeywords(prev.stretchKeywords, replyKws),
@@ -1537,6 +1549,7 @@ export async function compactDynamicAtTurnEnd(
       reason: decision.reason,
       resume: decision.resume,
       forceSummary,
+      hasNewPrompt,
       pointerStep,
     })
   } catch (error) {

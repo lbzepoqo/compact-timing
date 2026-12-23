@@ -361,7 +361,7 @@ function dynamicWorld(
     promptCache?: { isWarm: boolean; ttl: '5m' | '1h'; expiresAt?: number } | (() => { isWarm: boolean; ttl: '5m' | '1h'; expiresAt?: number } | undefined)
     haikuReply?: string
     haikuReplies?: string[]
-    haikuRouter?: (prompt: string) => string | undefined
+    haikuRouter?: (prompt: string) => string | undefined | Promise<string | undefined>
     forkReply?: string
     env?: Record<string, string | undefined>
     failEnvGet?: boolean
@@ -410,11 +410,11 @@ function dynamicWorld(
     return { value: undefined } as never
   })
   on('ui.log', () => ({ value: undefined }) as never)
-  on('model.complete', (_, e) => {
+  on('model.complete', async (_, e) => {
     seen.haikuCalls++
     seen.haikuTimeouts.push((e as { timeoutMs?: number }).timeoutMs)
     const prompt = String((e as { prompt?: unknown }).prompt ?? '')
-    const nextText = opts.haikuRouter ? opts.haikuRouter(prompt) : replyQueue ? replyQueue.shift() : opts.haikuReply
+    const nextText = opts.haikuRouter ? await opts.haikuRouter(prompt) : replyQueue ? replyQueue.shift() : opts.haikuReply
     return { value: nextText ? { isAnswered: true, text: nextText } : { isAnswered: false, reason: 'empty-reply' } } as never
   })
   on('model.fork', () => {
@@ -474,6 +474,30 @@ test('dynamic mode: auto-commits compact at warmBoundaryTokens with zero manual 
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(1)
   expect(seen.haikuCalls).toBe(0)
+})
+
+test('dynamic mode: a prompt sent while the turn end still decides drops that compaction and keeps its own topic shift', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
+  const messages = [msg('user', 'Fix the parser bug', 'h0'), msg('assistant', 'Parser fixed', 'h1')]
+  let isSent = false
+  const seen = dynamicWorld(on, $, {
+    tokens: 250_000,
+    messages,
+    haikuRouter: async prompt => {
+      if (prompt.includes('"relevance"')) return JSON.stringify({ relevance: 'unrelated', isNewTask: true, reason: 'Discord bot' })
+      if (isSent) return undefined
+      isSent = true
+      await $.prompt.submit({ text: 'Now switch to debugging the Discord bot crash', wait: false, origin: { kind: 'composer' } } as never)
+      return JSON.stringify({ state: 'task_done', focus: 'Parser fixed', userSteps: '' })
+    },
+  })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await finishTurn($)
+  expect(isSent).toBe(true)
+  expect(seen.compactedMessages).toHaveLength(0)
+  // The next turn's end still knows about the shift.
+  await finishTurn($)
+  expect(seen.compactArgs).toHaveLength(1)
+  expect(seen.compactArgs[0]).toContain('topic-shift-unrelated')
 })
 
 test('dynamic mode: the summary label says whether the model set a mark, the soft limit was reached or the plugin chose the point', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
