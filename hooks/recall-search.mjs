@@ -27,7 +27,7 @@ const stem = word => {
 /** The query's search terms, lower case: quoted phrases whole, then each word, then the parts of a compound word. */
 const queryTerms = query => {
   const terms = new Set()
-  const rest = query.toLowerCase().replace(/"([^"]+)"/g, (_, phrase) => {
+  const rest = lowered(query).replace(/"([^"]+)"/g, (_, phrase) => {
     if (phrase.trim()) terms.add(phrase.trim())
     return ' '
   })
@@ -70,10 +70,12 @@ const passagesOf = (text, lower, terms) => {
   while (start < text.length) {
     let end = Math.min(text.length, start + passageLength)
     if (end < text.length) {
-      const lineEnd = text.lastIndexOf('\n', end)
-      const wordEnd = text.lastIndexOf(' ', end)
-      if (lineEnd > start + passageLength / 3) end = lineEnd + 1
-      else if (wordEnd > start + passageLength / 3) end = wordEnd + 1
+      // Only in this passage: from the end of a long text without a space the search would run back to its start.
+      const passage = text.slice(start, end + 1)
+      const lineEnd = passage.lastIndexOf('\n')
+      const wordEnd = passage.lastIndexOf(' ')
+      if (lineEnd > passageLength / 3) end = start + lineEnd + 1
+      else if (wordEnd > passageLength / 3) end = start + wordEnd + 1
       const cut = end
       for (const term of terms) {
         const from = Math.max(start, cut - term.length + 1)

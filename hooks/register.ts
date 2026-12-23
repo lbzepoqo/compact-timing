@@ -191,23 +191,25 @@ async function nativeHandoff($: EngineInterface, marked: Mark | null, searchHow:
 }
 
 // Pointer mode at a boundary: the compaction hook answers with these parts in place of the summarizer. Without them
-// (no mode, no mark, no focus, no transcript path, a failure here) the same `/compact` makes a summary.
+// (no mode, no mark, no focus, no transcript path, a failure here) the same `/compact` makes a summary. Adaptive pointer
+// mode stores them without a mark too, at the soft limit, and adds them after that summary.
 function pointerStep($: EngineInterface, isAdaptive: boolean): PointerStep {
   return {
     prepare: async (marked, tokens, usage, forced) => {
       let parts: PointerParts | null = null
-      if (marked?.state === 'boundary') {
+      if (marked?.state === 'boundary' || (isAdaptive && marked === null)) {
         try {
           const path = await read($, transcriptPath)
           if (!path) {
             $.ui.log('compact-timing: pointer mode has no transcript path for this session, so this compaction makes a summary')
-          } else if (!marked.focus && !isAdaptive && !forced) {
+          } else if (!marked?.focus && !isAdaptive && !forced) {
             // Without a focus the pointer would hold no goal and no next step: the summary keeps more. Adaptive pointer
             // mode makes that summary itself and adds the other parts after it.
             $.ui.log('compact-timing: the boundary mark has no focus, so this compaction makes a summary instead of a pointer')
           } else {
             parts = await sessionParts($, path, marked, tokens, usage.startedAt)
-            if (forced) parts = { ...parts, forced }
+            const why = forced ?? (marked === null ? 'no mark was set' : undefined)
+            if (why) parts = { ...parts, forced: why }
           }
         } catch (error) {
           report($, `compact-timing: the pointer parts failed, making a plain summary (${error instanceof Error ? error.message : String(error)})`)

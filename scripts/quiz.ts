@@ -75,7 +75,7 @@ const titles = {
   focus: 'Focus',
   requests: "The user's requests",
   userSteps: 'Open steps you gave the user',
-  work: 'Your work ',
+  work: 'Your work (?:after the last commit|since the conversation started or was last compacted)',
   reply: 'Your last message',
   files: 'Files written this session with Write, Edit or NotebookEdit',
   uncommitted: 'Uncommitted changes',
@@ -90,11 +90,10 @@ export const partsOf = (pointer: string, tokens: number): { parts: PointerParts;
   const starts: { title: Title; at: number }[] = []
   let from = 0
   for (const title of Object.keys(titles) as Title[]) {
-    const heading = `\n\n## ${titles[title]}`
-    const at = pointer.indexOf(heading, from)
+    const found = [...pointer.matchAll(new RegExp(`\\n\\n## ${titles[title]}\\n`, 'g'))]
+    const at = found[0]?.index ?? -1
     // A focus or a message that quotes the plugin's own heading leaves no way to tell where the part ends.
-    if (at >= 0 && (pointer.indexOf(heading) !== at || pointer.indexOf(heading, at + 1) >= 0))
-      throw new Error(`the stored pointer has more than one "${titles[title]}" heading`)
+    if (found.length > 1 || (at >= 0 && at < from)) throw new Error(`the stored pointer has a second or misplaced "${titles[title]}" heading`)
     if (at < 0) {
       if (optionalTitles.includes(title)) continue
       throw new Error(`the stored pointer has no "${titles[title]}" part`)

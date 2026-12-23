@@ -590,6 +590,10 @@ const linkTarget = String.raw`[\s\S]+?`
 const hostNotice = new RegExp(
   `^(?:${[
     String.raw`Delegated task ${taskId}(?: \([\s\S]*?\))?(?: in child thread \S+)?(?: reached a terminal state| \[[a-z_]+\])(?::\n|\. Use task_status )`,
+    // Since T3 Code named the task by its title, with the end of its id: `Delegated task "Review" [completed] in child thread … (…b52e):`
+    String.raw`Delegated task (?:"[^\n]*" )?\[[a-z_]+\](?: in child thread \S+)? \(…\S{1,8}\)(?::\n|\. Use task_status )`,
+    String.raw`Delegated tasks? finished\. (?:Read the result with|Call) task_status `,
+    String.raw`Delegated task \S+ is blocked on a question\. Use t3_pending_request with `,
     String.raw`Delegated task ${taskId} (?:asked a question and is still working\.|is blocked on a question and cannot continue)`,
     String.raw`Delegated tasks ${taskId}(?:, ${taskId})* reached terminal states\.`,
     String.raw`(?:Update on pull request|Pull request) ${pullRequest}(?:, which | was merged into | was closed without merging)`,
@@ -638,7 +642,7 @@ const effortPrefix = /^Ultrathink:\s*/i
 const appBlock = /<external_(mcp_app_[\w.-]+)(?: updated_at="[^"]*")?>/y
 /** The start of what T3 Code sends after that context: another block, or a message, notice or context of its own. */
 const hostTextFollows = new RegExp(
-  String.raw`\s*(?:Ultrathink:\s*)?(?:<external_mcp_app_|\[T3 Code: |Context handoff \(|You are in a side chat |Note: (?:the T3 server restarted|the agent runtime process exited|Stop on this thread)|Delegated tasks? node:|Update on pull request #|Pull request #|T3 Code stopped watching |Background task completed\.|The user (?:linked|declined) |Linking |Continue where you left off\.)`,
+  String.raw`\s*(?:Ultrathink:\s*)?(?:<external_mcp_app_|\[T3 Code: |Context handoff \(|You are in a side chat |Note: (?:the T3 server restarted|the agent runtime process exited|Stop on this thread)|Delegated tasks? (?:node:|"|\[|finished\.)|Update on pull request #|Pull request #|T3 Code stopped watching |Background task completed\.|The user (?:linked|declined) |Linking |Continue where you left off\.)`,
   'y',
 )
 const spaces = /\s*/y
@@ -1242,16 +1246,14 @@ export const handoffText = (parts: PointerParts, reason: string, searchHow = tra
 export const nativeHandoffText = (parts: PointerParts, state?: Mark['state'], searchHow = transcriptSearchHow) =>
   [
     `compact-timing: an automatic message from a plugin, not written by the user. Claude Code compacted this conversation on its own, possibly in the middle of a turn, and made the summary just before this message. The plugin added the parts a summary paraphrases or cannot know: ${parts.focus ? `the focus of your \`${state}\` mark (where it disagrees with the summary, trust the summary), ` : ''}the user's requests, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits. The newest request may be unfinished: go on from where the summary says the work stood.`,
-    ...pointerSections(parts, [], searchHow).filter(section => parts.focus || !section.startsWith('## Focus\n')).map(section =>
-      !parts.userSteps && section.startsWith('## Open steps') ? '## Open steps you gave the user\nNot listed: see the summary.' : section,
-    ),
+    ...pointerSections(parts, [], searchHow, true),
   ].join('\n\n')
 
 /** The parts the pointer and the message after an adaptive summary share, with `middle` after the open steps. */
-const pointerSections = (parts: PointerParts, middle: readonly string[], searchHow: string) => [
-  `## Focus\n${parts.focus || 'None given.'}`,
+const pointerSections = (parts: PointerParts, middle: readonly string[], searchHow: string, isNative = false) => [
+  ...(isNative && !parts.focus ? [] : [`## Focus\n${parts.focus || 'None given.'}`]),
   `## The user's requests\nVerbatim, oldest first; a later request can change an earlier one.\n${parts.requests}`,
-  `## Open steps you gave the user\n${parts.userSteps || (parts.forced ? 'Not listed: see the summary.' : 'None listed.')}`,
+  `## Open steps you gave the user\n${parts.userSteps || (parts.forced || isNative ? 'Not listed: see the summary.' : 'None listed.')}`,
   ...middle,
   `## Files written this session with Write, Edit or NotebookEdit\nFiles changed through Bash are not listed.\n${parts.files}`,
   // Left out where git answers neither question, as outside a repository: the commits part already says why.

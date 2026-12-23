@@ -895,7 +895,8 @@ function simulateDynamic(
             bucket.mistimed.total++
           }
           bucket.weightedTokens.summarizer += simTokens * WEIGHT_CACHE_READ + 3_000 * WEIGHT_OUTPUT
-          simTokens = s.baseTokens + 12_000
+          // The summary, and the message with the exact parts after it.
+          simTokens = s.baseTokens + 15_000
           activeToolResultTokens = 0
           cacheValid = false
           currentMark = null

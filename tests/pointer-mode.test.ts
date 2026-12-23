@@ -1171,6 +1171,17 @@ test('pointer mode: no mark at the soft limit makes a summary', { options: point
   expect(seen.installed).toEqual(['the summary'])
 })
 
+for (const dynamicMode of [false, true])
+  test(`adaptive pointer mode: no mark at the soft limit makes a summary with the parts after it${dynamicMode ? ', in dynamic mode too' : ''}`, { options: { pointerMode: true, dynamicMode, sidecarJudge: false } }, async ($, on) => {
+    const seen = world(on, $, 320_000)
+    await start($)
+    await prompt($, 'Fix the parser in src/parse.ts', 'composer')
+    await endTurn($)
+    expect(seen.summarized).toEqual(['manual'])
+    expect(seen.added[0]).toContain('Fix the parser in src/parse.ts')
+    expect(seen.added[0]).toContain('abc123 2026-11-12 09:00 Fix the parser')
+  })
+
 test('pointer mode: without a transcript path the boundary compaction makes a summary', { options: pointerOnly }, async ($, on) => {
   const seen = world(on, $)
   await start($, '')
@@ -1528,7 +1539,7 @@ test('adaptive pointer mode: Claude Code\'s own compaction quotes a busy mark\'s
   expect(after[1]?.text).toContain('## Focus\nKeep the failing test name.')
 })
 
-test('adaptive pointer mode: Claude Code\'s own compaction keeps its summary when a skip or a missing path leaves nothing to add', { options: { pointerMode: true } }, async ($, on) => {
+test('adaptive pointer mode: Claude Code\'s own compaction keeps its summary when the transcript path is unknown', { options: { pointerMode: true } }, async ($, on) => {
   const seen = world(on, $)
   await start($, '')
   const { messages: after } = (await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as never)) as unknown as { messages: { text: string }[] }

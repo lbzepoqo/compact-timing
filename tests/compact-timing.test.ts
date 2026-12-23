@@ -192,6 +192,10 @@ const hostNotices = [
   `Delegated task ${taskId} reached a terminal state. Use task_status with taskId ${taskId} to read the result.`,
   `Delegated tasks ${taskId}, ${taskId}2 reached terminal states. Use task_status with each taskId to read the results.`,
   `Delegated task ${taskId} in child thread thread:x [failed]. Use task_status with taskId ${taskId} to read the result.`,
+  `Delegated task "Review: a "quoted" title (#14)" [completed] in child thread thread:delegated-task:x (…b52e):\nNo findings.`,
+  `Delegated task "Fix" [failed] (…b52e). Use task_status with taskId ${taskId} to read the result.`,
+  'Delegated task finished. Read the result with task_status {"taskId":"x"}',
+  `Delegated task ${taskId} is blocked on a question. Use t3_pending_request with {} for both actions.`,
   `Delegated task ${taskId} asked a question and is still working. Read it with t3_pending_request action read.`,
   `Delegated task ${taskId} is blocked on a question and cannot continue until it is answered.`,
   'Pull request #541 (https://github.com/example/repo/pull/541) was merged into main by someone as 5ac3947, so T3 Code stopped watching it.',
@@ -223,6 +227,7 @@ test("T3 Code's current notices leave the source as it was, and a message typed 
   expect(requestSource('T3 Code stopped watching pull request #9 (https://github.com/o/r/pull/9) because the branch changed. Restart the watch.')).toBe('user')
   // A task id the user typed, without the words T3 Code puts after it.
   expect(requestSource('Delegated task node:delegated-task:x is stuck. Please take over.')).toBe('user')
+  expect(requestSource('Delegated task "Fix" [failed] again, take it over')).toBe('user')
   expect(requestSource('Delegated task node:delegated-task:x (the review) looks done, merge it')).toBe('user')
 })
 

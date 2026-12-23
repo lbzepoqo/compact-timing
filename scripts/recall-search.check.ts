@@ -81,6 +81,7 @@ test('a phrase or a character that stands where a long line is cut is found whol
     [`${'x'.repeat(699)}🟢marker and more`, '"🟢marker"'],
     [`${'x'.repeat(699)}🟢marker and more`, 'marker'],
     [`İ${'x'.repeat(690)} zebra foxtrot and more`, '"zebra foxtrot"'],
+    ['İstanbul', '"İstanbul"'],
   ] as const) {
     writeFileSync(file, said('user', `${text} ${'y'.repeat(900)}`))
     const found = await search(query)
@@ -88,6 +89,11 @@ test('a phrase or a character that stands where a long line is cut is found whol
     expect(found).not.toContain('\uFFFD')
   }
 })
+
+test('a long text without a space or a line break takes no longer than any other', async () => {
+  writeFileSync(file, said('user', `zebra${'x'.repeat(8_000_000)}`))
+  expect(await search('zebra')).toContain('zebrax')
+}, 15_000)
 
 test('the same text said twice comes back once, as the newer one', async () => {
   writeFileSync(file, [said('user', 'zebra port 1'), said('user', 'zebra port 1', { timestamp: '2026-12-02T10:00:00.000Z' })].join('\n'))
