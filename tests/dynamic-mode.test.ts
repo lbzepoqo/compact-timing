@@ -773,12 +773,12 @@ test('regression: a commit below the cutoff does not carry into the next turn, a
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
-test('regression (re-review #2): judge mid_debugging and waiting_external block compaction, and a manual /compact keeps the failure protection', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
+test('regression (re-review #2): judge mid_debugging blocks compaction, and a manual /compact keeps the failure protection', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
   const messages = [msg('user', 'Debug single-turn crash', 'h0'), msg('assistant', 'Tracing segfault in allocator', 'h1')]
   const verdict = (state: string) => JSON.stringify({ state, focus: 'Tracing segfault', userSteps: '' })
-  const seen = dynamicWorld(on, $, { tokens: 310_000, messages, haikuReplies: [verdict('waiting_external'), verdict('mid_debugging')] })
+  const seen = dynamicWorld(on, $, { tokens: 310_000, messages, haikuReplies: [verdict('mid_debugging'), verdict('mid_debugging')] })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  // Past softTokens (300k), both verdicts hold the compaction back.
+  // Past softTokens (300k), the verdict holds the compaction back.
   await finishTurn($)
   expect(seen.haikuCalls).toBe(1)
   expect(seen.compactedMessages).toHaveLength(0)
@@ -827,6 +827,19 @@ test('regression (re-review #5): omitted userSteps forces summary in dynamic poi
     hasVerifiedUserSteps: false,
     effectiveMark: { userSteps: 'Run `kubectl apply`' },
   })
+  // A turn that waits on something external is left alone only below the soft limit.
+  const waiting = (tokens: number) =>
+    dynamicTurnDecision({
+      currentMark: null,
+      state: emptyDynamicState,
+      tokens,
+      isAborted: false,
+      thresholds,
+      cache: warmCache,
+      judge: { state: 'waiting_external', focus: 'Waiting on CI', userSteps: '' },
+    })
+  expect(waiting(290_000)).toMatchObject({ action: 'none', reason: 'waiting-external' })
+  expect(waiting(310_000)).toMatchObject({ action: 'compact', reason: 'dynamic-soft' })
 
   // Integration: manual boundary WITHOUT userSteps forces summary; WITH explicit userSteps allows pointer-only!
   const messages = [msg('user', 'Run setup', 'h0'), msg('assistant', 'Done! Run `npm run seed`', 'h1')]

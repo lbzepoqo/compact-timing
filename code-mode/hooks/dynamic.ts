@@ -444,7 +444,7 @@ export type DynamicDecision = {
  * 2. Manual `busy` mark: never compacts, unless a newer commit or topic shift made the mark stale.
  * 3. Unresolved failure (`recentFailure` or judge `mid_debugging`): never compacts.
  * 4. Manual `boundary` mark: from `coldBoundaryTokens` when the cache is cold or expiring, `warmBoundaryTokens` when warm.
- * 5. Judge `waiting_external`: never compacts.
+ * 5. Judge `waiting_external`: compacts only from `softTokens`.
  * 6. Topic shift: `unrelated` from `floorTokens`, `summary_only` from the cutoff in 4.
  * 7. Commit in this turn, or judge `task_done`/`milestone_saved`: from the cutoff in 4.
  * 8. Dynamic soft limit (`softTokens`).
@@ -510,8 +510,8 @@ export const dynamicTurnDecision = (input: {
     return { action: 'none', reason: 'boundary-below-threshold', effectiveMark: currentMark, nextMark: null, resume: false }
   }
 
-  // 4. Waiting on external event (CI / user verification): don't disrupt
-  if (judge?.state === 'waiting_external') {
+  // 4. Waiting on external event (CI / user verification): don't disrupt below the soft limit
+  if (judge?.state === 'waiting_external' && tokens < thresholds.softTokens) {
     return { action: 'none', reason: 'waiting-external', effectiveMark: null, nextMark: null, resume: false }
   }
 
