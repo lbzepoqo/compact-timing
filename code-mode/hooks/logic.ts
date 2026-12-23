@@ -235,16 +235,23 @@ export const resumePrompt = (focus: string, isPointer = false) =>
         'The summary is newer than this focus: skip any step it shows done, and check before repeating a commit, push or deploy.',
       ].join('\n')
 
-/** The first summary line, so the user and the model can tell a plugin compaction from a typed /compact: both are recorded as `manual`. */
-export const summaryLabel = (current: Mark | null, tokens: number) =>
-  `Start the summary with this line: "Compacted by the compact-timing plugin at ${thousands(tokens)} tokens, ${current?.state === 'boundary' ? 'at a `boundary` mark' : 'at the soft limit with no mark'}."`
+/** Where the plugin compacted, as the label says it. An audit script outside this repo looks for these words. */
+export const compactedAtMark = 'at a `boundary` mark'
+export const compactedAtSoftLimit = 'at the soft limit with no mark'
+
+/**
+ * The first summary line, so the user and the model can tell a plugin compaction from a typed /compact: both are
+ * recorded as `manual`. `where` is given when the mark is one dynamic mode made up, which the model did not set.
+ */
+export const summaryLabel = (current: Mark | null, tokens: number, where = current?.state === 'boundary' ? compactedAtMark : compactedAtSoftLimit) =>
+  `Start the summary with this line: "Compacted by the compact-timing plugin at ${thousands(tokens)} tokens, ${where}."`
 
 /**
  * The arguments of the plugin's `/compact`: the label and the focus. The compaction hook adds the standing
  * instructions to every compaction, this one too.
  */
-export const pluginCompactArgs = (current: Mark | null, tokens: number) =>
-  [summaryLabel(current, tokens), current?.focus ?? ''].filter(Boolean).join('\n\n')
+export const pluginCompactArgs = (current: Mark | null, tokens: number, where?: string) =>
+  [summaryLabel(current, tokens, where), current?.focus ?? ''].filter(Boolean).join('\n\n')
 
 /** Why the plugin's own `/compact` did not stand, or null when it did. */
 export const ownCompactFailure = (outcome: OwnCompact): string | null => {

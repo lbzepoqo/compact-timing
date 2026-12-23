@@ -8,6 +8,8 @@ import type {
 import type { Cell, Limits, Mark, OwnCompact, PointerStep, TurnCells } from './logic'
 import {
   commitSubjects,
+  compactedAtMark,
+  compactedAtSoftLimit,
   isCommitLogged,
   lastReply,
   maxKeptChars,
@@ -1098,9 +1100,15 @@ export const isReadOnlyShellCommand = (command: string): boolean => {
   return segments !== null && segments.length > 0 && segments.every(isReadOnlySegment)
 }
 
+const isManualBoundary = (reason: string) => reason.startsWith('manual-boundary')
+
+/** Where a dynamic compaction ran, for the summary's label: at the model's mark, at the soft limit, or at a point the plugin chose. */
+const compactedWhere = (reason: string) =>
+  isManualBoundary(reason) ? compactedAtMark : reason === 'dynamic-soft' ? compactedAtSoftLimit : `at a point the plugin chose (${reason})`
+
 /** `/compact` arguments for dynamic compactions: keeps known `userSteps` verbatim in summary mode too. */
-export const dynamicCompactArgs = (current: Mark | null, tokens: number): string => {
-  const base = pluginCompactArgs(current, tokens)
+export const dynamicCompactArgs = (current: Mark | null, tokens: number, reason: string): string => {
+  const base = pluginCompactArgs(current, tokens, compactedWhere(reason))
   const steps = current?.userSteps?.trim()
   return steps ? `${base}\n\nOpen user steps to preserve verbatim:\n${steps}` : base
 }
@@ -1375,7 +1383,7 @@ export async function onDynamicPromptSubmit(
 
 /** Why a dynamic compaction without listed user steps makes a summary, for the message added after it. */
 const forcedSummary = (reason: string) =>
-  reason.startsWith('manual-boundary') ? 'the mark did not list the open user steps' : `the plugin chose this point itself (${reason})`
+  isManualBoundary(reason) ? 'the mark did not list the open user steps' : `the plugin chose this point itself (${reason})`
 
 /** Runs the plugin's own `/compact` for a dynamic decision, then resumes when the mark asked for it. */
 async function executeDynamicCompact(
@@ -1400,7 +1408,7 @@ async function executeDynamicCompact(
   try {
     await cells.ownCompact.update((): OwnCompact => null)
     $.ui.toast(`${plugin}: compacting at ${thousands(opts.tokens)} tokens (${opts.reason})${isResumeShown ? ', then resuming' : ''}`)
-    await $.command.run({ command: 'compact', args: dynamicCompactArgs(opts.effectiveMark, opts.tokens) })
+    await $.command.run({ command: 'compact', args: dynamicCompactArgs(opts.effectiveMark, opts.tokens, opts.reason) })
   } finally {
     await cells.ownCompact
       .update(previous => {

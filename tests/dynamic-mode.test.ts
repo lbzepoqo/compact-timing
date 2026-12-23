@@ -476,6 +476,29 @@ test('dynamic mode: auto-commits compact at warmBoundaryTokens with zero manual 
   expect(seen.haikuCalls).toBe(0)
 })
 
+test('dynamic mode: the summary label says whether the model set a mark, the soft limit was reached or the plugin chose the point', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
+  const seen = dynamicWorld(on, $, {
+    tokens: 310_000,
+    messages: [msg('user', 'Fix parser', 'h0'), msg('assistant', 'Done', 'h1')],
+    haikuReplies: ['task_done', 'active_work'].map(state => JSON.stringify({ state, focus: 'Parser fixed', userSteps: '' })),
+  })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'boundary', focus: 'Parser fixed', tool_use_id: 'm1' } as never)
+  await finishTurn($)
+  await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix parser"', tool_use_id: 'c1' } as never)
+  await finishTurn($)
+  await finishTurn($)
+  await finishTurn($)
+  const label = (where: string) => `Start the summary with this line: "Compacted by the compact-timing plugin at 310k tokens, ${where}."`
+  expect(seen.compactArgs.map(text => text.split('\n')[0])).toEqual([
+    label('at a `boundary` mark'),
+    label('at a point the plugin chose (auto-commit-boundary)'),
+    label('at a point the plugin chose (judge-task_done)'),
+    // The judge gave a focus, which must not make this one look like the model's mark.
+    label('at the soft limit with no mark'),
+  ])
+})
+
 test('dynamic mode: active shell failure protects against full wipe without manual busy mark', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   const messages = [msg('user', 'Debug crash', 'h0'), msg('assistant', 'Running test', 'h1')]
   const seen = dynamicWorld(on, $, { tokens: 260_000, messages })
@@ -653,7 +676,7 @@ test('regression: recentFailure beats manual boundary mark, also with an earlier
 })
 
 test('regression: dynamicCompactArgs preserves userSteps, and unverified automatic pointer boundary forces summary', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: false } }, async ($, on) => {
-  expect(dynamicCompactArgs({ state: 'boundary', focus: 'Done', userSteps: 'Run `npm run migrate`', resume: false }, 150_000)).toContain(
+  expect(dynamicCompactArgs({ state: 'boundary', focus: 'Done', userSteps: 'Run `npm run migrate`', resume: false }, 150_000, 'manual-boundary')).toContain(
     'Run `npm run migrate`',
   )
   // Auto-commit in pointer mode with sidecarJudge: false has unverified userSteps -> must summarize, never pointer-only!
