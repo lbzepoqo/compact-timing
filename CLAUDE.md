@@ -23,6 +23,14 @@ claude plugin test . && (cd code-mode && claude plugin test .)
 ~/.bun/bin/bunx tsc --noEmit -p . && (cd code-mode && ~/.bun/bin/bunx tsc --noEmit -p .)
 ```
 
+The search behind the `recall` tool runs as its own process, which `claude plugin test` cannot start:
+`bun test ./scripts/recall-search.check.ts`.
+
+A change to a handoff's wording or parts is measured with `bun scripts/quiz.ts run` (98 model calls, about 4 minutes; try
+one case first with `--cases 0 --repeats 1 --grades 1`). Compare it with a run of the old code: a difference inside the
+low-high range says nothing. The cases and results in `~/.local/share/compact-timing-quiz` are private conversations:
+never commit or quote them.
+
 `tsc` reads the Claude Code API types from `.claude-plugin/types/` (gitignored) in both folders. Claude Code rewrites
 them only when an interactive session loads the plugins; `claude -p` and `claude plugin test` leave them as they are.
 After a Claude Code update, start one and quit before typechecking, then check that the first line of

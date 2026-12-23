@@ -73,10 +73,12 @@ import {
   thresholdsFromUsage,
 } from '../code-mode/hooks/dynamic'
 import type { DynamicCells, DynamicConfig, DynamicState } from '../code-mode/hooks/dynamic'
+import { recallAnswer, recallDescription, recallSchema, withRecall } from './recall'
 
 // The tests and older imports read the logic from here.
 export * from '../code-mode/hooks/logic'
 export * from '../code-mode/hooks/dynamic'
+export * from './recall'
 
 // The last mark the model set in this session. Values are held per session, so sessions do not see
 // each other's marks. `mark`, `noted`, `nudged`, `resumes`, `fromAgent`, `sessionRecord` and `commitCalls` are kept with the
@@ -95,7 +97,7 @@ const resumes = atom({ plugin: 'compact-timing', key: 'resumes' } as const, 0)
 const fromAgent = atom({ plugin: 'compact-timing', key: 'fromAgent' } as const, false)
 const ownCompact = atom({ plugin: 'compact-timing', key: 'ownCompact' } as const, null as OwnCompact)
 const pointer = atom({ plugin: 'compact-timing', key: 'pointer' } as const, null as PointerParts | null)
-// Only classic hook events carry the transcript path; pointer mode records it from SessionStart and UserPromptSubmit.
+// Only classic hook events carry the transcript path; pointer mode and `recall` record it from SessionStart and UserPromptSubmit.
 const transcriptPath = atom({ plugin: 'compact-timing', key: 'transcriptPath' } as const, '')
 const sessionRecord = atom({ plugin: 'compact-timing', key: 'sessionRecord' } as const, emptyRecord)
 // Pointer mode: the ids of the main agent's shell calls that made a commit by HEAD's reflog (`isCommitLogged`), newest
@@ -213,15 +215,30 @@ export const register: Register = (on, options) => {
     dynamicMode: options.dynamicMode === true,
     sidecarJudge: options.dynamicMode === true && options.sidecarJudge !== false,
   }
+  const isRecallOn = options.recallTool !== false
+  let recallTool = 'mcp__compact-timing__recall'
+  /** The plugin's own text, naming the `recall` tool as the way to search the transcript when it is there. */
+  const searchable = (text: string) => (isRecallOn ? withRecall(text, recallTool) : text)
 
   on('session.start', async ($, e, next) => {
     const registered = await $.tool.register({
       name: 'mark',
-      description: ruleText(limits, isPointerMode, isAdaptive),
+      description: ruleText(limits, isPointerMode, isAdaptive, dynamicConfig.dynamicMode),
       inputSchema: markSchema(isPointerMode),
       isDeferred: false,
     })
     markTool = registered.tool
+    if (isRecallOn) {
+      const recall = await $.tool.register({
+        name: 'recall',
+        description: recallDescription,
+        inputSchema: recallSchema,
+        isDeferred: false,
+        isReadOnly: true,
+        isConcurrencySafe: true,
+      })
+      recallTool = recall.tool
+    }
     return next(e)
   })
 
@@ -238,7 +255,7 @@ export const register: Register = (on, options) => {
     })
   }
 
-  if (isPointerMode) {
+  if (isPointerMode || isRecallOn) {
     // Recorded on both: `/clear` starts a new transcript, and a plugin enabled mid-session first sees a prompt. Written
     // only when it changed, so a prompt costs a read.
     on('classic.SessionStart', async ($, e, next) => {
@@ -267,6 +284,8 @@ export const register: Register = (on, options) => {
   )
 
   on('tool.call', async ($, e, next) => {
+    if (isRecallOn && e.tool === recallTool)
+      return { result: await recallAnswer($, e as unknown as { query?: unknown; agentId?: string }, await read($, transcriptPath).catch(() => '')) }
     if (e.tool === markTool) {
       if (e.agentId !== undefined) return { result: 'Only the main conversation sets the compaction mark.' }
       const input = e as unknown as { state?: unknown; focus?: unknown; resume?: unknown; userSteps?: unknown }
@@ -453,11 +472,12 @@ export const register: Register = (on, options) => {
       if (own === 'pending' && parts) {
         const reason = parts.forced ?? (isAdaptive ? summaryReason(parts.focus, e.messages, markTool) : null)
         if (reason === null)
-          pointed = { messages: [{ role: 'user', text: pointerText(parts, lastReply(e.messages), workPart(e.messages, markTool, committed)), toolUses: [] }] }
-        else handoff = { reason, text: handoffText(parts, reason) }
+          pointed = { messages: [{ role: 'user', text: searchable(pointerText(parts, lastReply(e.messages), workPart(e.messages, markTool, committed))), toolUses: [] }] }
+        else handoff = { reason, text: searchable(handoffText(parts, reason)) }
       }
     }
-    const summarized = pointed ?? (await next(await markInstructions(e, cells.mark, markTool)))
+    const instructed = pointed ? e : await markInstructions(e, cells.mark, markTool)
+    const summarized = pointed ?? (await next(instructed.instructions === undefined ? instructed : { ...instructed, instructions: searchable(instructed.instructions) }))
     // A skipped summary gets nothing added. The handoff goes right after the summary, before any message the engine
     // kept, which keep their handles and stand as the engine has them.
     let result = summarized

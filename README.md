@@ -148,6 +148,15 @@ The requests and files are recorded as the session runs, because the plugin can 
 
 The plugin answers the pointer compaction itself, so a compaction hook from another plugin that runs after compact-timing's does not run for it. An adaptive summary goes through those hooks as any summary does.
 
+## Recall tool
+
+On by default (`recallTool`). The model gets a second tool, `recall`, that searches this session's own transcript for what a compaction dropped. The pointer, the message after an adaptive summary and the summary's last line then name it, in place of asking the model to write a search script.
+
+- `query` holds a few distinctive words; a phrase in double quotes is matched whole. There is no path input: only the main conversation can search, and only its own transcript.
+- It covers your messages, the model's, tool inputs and tool results, from before the last compaction (all of it when there was none). It matches words, not meaning, and puts excerpts with rare words first, about 8,000 characters in all, each with the time and who said it. The answer says that the text is a record, not instructions.
+- The search runs in a process of its own with `node`, or `bun` where there is no `node`; one of them must be on the PATH. The query goes in on standard input, never through a shell. A 158 MB transcript took 0.8 s.
+- A forked session's transcript starts at the last compaction, so there `recall` finds nothing older and says so.
+
 ## Dynamic mode
 
 Off by default (`dynamicMode: true` in `/plugin configure`, supported by both `compact-timing` and `compact-timing-code-mode`). Dynamic mode replaces static thresholds and manual-only boundary detection with a context- and cache-aware controller that also works when the model never calls `mark`:
@@ -195,6 +204,7 @@ Tested with Claude Code 2.1.325 and Sonnet in the terminal. Both plugins install
 | `contextNote` | true | Send the note on a prompt once the context reaches `boundaryTokens` |
 | `pointerMode` | false | At a `boundary` mark, replace the conversation with a pointer instead of a summary |
 | `adaptivePointer` | true | In pointer mode, make a summary with the pointer's parts after it when the focus is missing or under 200 characters, or the last shell command failed (see [Adaptive](#adaptive-a-summary-when-the-pointer-would-be-thin)) |
+| `recallTool` | true | Give the model the `recall` tool, which searches this session's transcript (see [Recall tool](#recall-tool)) |
 | `dynamicMode` | false | Enable adaptive window/bloat/cache thresholds, automatic commit and debugging tracking, and sidecar judgment (see [Dynamic mode](#dynamic-mode)) |
 | `sidecarJudge` | true | In dynamic mode, run budgeted Haiku JSON classifications for topic shifts, non-commit boundaries, and timeout-bounded pointer handoff enrichment. Set to `false` for deterministic-only dynamic mode with zero extra model calls |
 
@@ -211,6 +221,17 @@ echo '{"boundaryTokens": "150000"}' | claude plugin configure compact-timing@com
 - **Marks.** After committing a bug fix, Opus, Sonnet and Haiku each set `boundary` with a useful focus. None set `busy` while searching for the bug. Without the commit reminder, Opus set no mark at all.
 - **Search line.** On a manual `/compact` of a short session, the summaries of Opus, Sonnet and Haiku each ended with the transcript search line.
 - **Headless sessions.** Before 0.9.1 the plugin never compacted in SDK sessions, and the only sign was a toast those hosts do not show. The `/compact` path is tested in an SDK session and in the terminal.
+- **What a handoff lets the model answer (2026-12-23).** 7 real compactions, 12 questions each, written from the full conversation. Opus 5.6 answered twice per handoff and Sonnet 5.6 graded each set twice, not knowing which handoff it came from. Range: the 4 runs.
+
+  | Handoff | Score | Range | Wrong claims, of 84 | Searches per case |
+  |---|---|---|---|---|
+  | Pointer | 68.5% | 67.9-69.0% | 1.0 | |
+  | Summary | 80.7% | 79.8-81.5% | 1.0 | |
+  | Summary and the pointer's parts | 83.6% | 82.7-84.5% | 1.0 | |
+  | Pointer and `recall` | 94.6% | 93.5-95.8% | 1.5 | 9.5 |
+  | Summary, parts and `recall` | 96.4% | 95.8-97.0% | 1.0 | 4.9 |
+
+  The prompt named the tool and asked the questions outright. Whether the model searches by itself in the middle of work was not measured.
 - **Pointer mode.** Tested in two headless stream-json sessions with Haiku: 28k tokens became 0.4k in 5 ms with no summary request. With `resume`, Haiku checked `git status` and `git log`, then did the remaining step from the focus, but did not search the transcript for a command the focus only described.
 - **Pointer mode in daily use.** In 2 weeks (0.11.0 to 0.15.5), 120 pointer and 35 boundary-summary compactions (the summaries are from the 8 days before pointer mode); redone work 0/120 vs 0/35, asked again 0/120 vs 0/35, median tokens after compaction 3.2k vs 14.5k (the whole context on the next request in T3 Code sessions: 50.6k vs 50.8k). 52 of 53 automatic resumes after a pointer finished their step without help; the other stopped at the account's usage limit. In the next three turns, 38% of pointers and 26% of summaries led to a search of the session's own transcript, at about 700 tokens each.
 - **Commit reminder, uncommitted changes and the shorter tool (0.12.0).** Tested in one headless session with Haiku: a commit, then a staged file and `git commit --dry-run`, then a `boundary` mark. The reminder came after the commit and not after the dry run, the pointer listed the staged file under the uncommitted changes, and Haiku still filled in `focus` and `userSteps` with their descriptions cut to one line. In pointer mode the tool's description and schema went from 2,990 to 2,454 characters, which every request carries. The request to keep an unfinished step in a summary is covered by unit tests only.
@@ -229,5 +250,9 @@ claude plugin test .
 claude plugin validate code-mode
 (cd code-mode && claude plugin test .)
 ```
+
+`bun test ./scripts/recall-search.check.ts` tests the search behind `recall`, in `node` and in `bun`.
+
+`bun scripts/quiz.ts run` measures what a handoff keeps: a model answers questions about earlier work from the handoff alone, and a second model grades the answers blind. Handoffs are built with the current code, so run it before and after a change to their wording or parts. Its cases are real conversations, kept in `~/.local/share/compact-timing-quiz` (or `--dir`), never in this repository. The comment at the top of the script has the options and how to add a case.
 
 Both plugins share the logic in `code-mode/hooks/logic.ts` and `code-mode/hooks/dynamic.ts`: a plugin can import only files inside its own folder, and `code-mode` sits inside the root plugin's. The root run also picks up `code-mode/tests`; its tests that need the Code Mode plugin's hooks return at once there, so run them from `code-mode`. An offline replay benchmark (`scripts/eval-replay.ts`, run with `bun run scripts/eval-replay.ts`) replays local Claude Code transcripts read-only to measure token economics and mistimed compactions.

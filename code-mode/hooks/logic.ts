@@ -112,26 +112,27 @@ export const shouldCompact = (current: Mark | null, tokens: number | undefined, 
 
 export const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
 
-const pointerFocus = (isAdaptive: boolean) =>
+const pointerFocus = (isAdaptive: boolean, isStepsNeeded: boolean) =>
   `what the next context must keep. At a \`boundary\` the plugin replaces the conversation with your focus, the requests the user typed, verbatim, \`userSteps\`, a digest of your work after the last commit (your messages, the tool calls, what failed), your last message, the files written, the uncommitted changes, the transcript path and the commits since the session started; ${
     isAdaptive
-      ? `no summary is made, unless the focus is missing or under ${minFocus} characters or your last shell command failed with an error and nothing committed after it: then a summary is made and those parts are added after it.`
+      ? `no summary is made, unless the focus is missing or under ${minFocus} characters or your last shell command failed with an error and nothing committed after it${isStepsNeeded ? ', or `userSteps` is left out' : ''}: then a summary, which takes most of a minute, is made and those parts are added after it.`
       : 'no summary is made.'
   } Write it as a handoff: the goal, what is done, the next step, open decisions, what you ruled out and why, file paths.${isAdaptive ? '' : ' Without a focus the plugin makes a summary instead.'}`
-const pointerUserSteps =
-  'with `boundary`: every step, command or question you gave the user that they have not yet reported done or answered: commands exactly, the rest briefly, with what each one is for. Steps in the message that ends the turn need not be listed: the pointer keeps that message.'
+const pointerUserSteps = (isStepsNeeded: boolean) =>
+  'with `boundary`: every step, command or question you gave the user that they have not yet reported done or answered: commands exactly, the rest briefly, with what each one is for. Steps in the message that ends the turn need not be listed: the pointer keeps that message.' +
+  (isStepsNeeded ? ' Always set it: write "none" when nothing is open.' : '')
 
 /**
  * The tool description: what the model reads about the marks. Pointer mode changes the focus and adds `userSteps`;
- * adaptive pointer mode says when a summary is made instead.
+ * adaptive pointer mode says when a summary is made instead, and dynamic mode makes one when `userSteps` is left out.
  */
-export const ruleText = (limits: Limits, isPointerMode = false, isAdaptive = false) =>
+export const ruleText = (limits: Limits, isPointerMode = false, isAdaptive = false, isStepsNeeded = false) =>
   [
     'Sets the compaction mark for this conversation. The compact-timing plugin compacts at task boundaries instead of at a fixed token count.',
     `- \`boundary\`: call after a task or milestone whose state is saved outside the conversation (committed, or in a plan or notes file). The plugin compacts at the end of that turn when the context contains ${thousands(limits.boundaryTokens)} tokens or more. Either way the mark is dropped when the turn ends.`,
     '- `busy`: call before a step whose details exist only in the conversation, such as a debugging sequence or reading test output. The plugin does not compact while the mark is `busy`. Call with `boundary` when the step is done.',
-    isPointerMode ? `- \`focus\`: ${pointerFocus(isAdaptive)}` : '- `focus`: what the summary must keep: the next step, open decisions, file paths.',
-    ...(isPointerMode ? [`- \`userSteps\`: ${pointerUserSteps}`] : []),
+    isPointerMode ? `- \`focus\`: ${pointerFocus(isAdaptive, isStepsNeeded)}` : '- `focus`: what the summary must keep: the next step, open decisions, file paths.',
+    ...(isPointerMode ? [`- \`userSteps\`: ${pointerUserSteps(isStepsNeeded)}`] : []),
     `- \`resume\`: set it with \`boundary\` when steps of the current request remain. Then end the turn: the plugin compacts and sends the focus back as a prompt, so the work continues. The plugin can compact only between turns, so a long turn otherwise keeps growing. ${agentResumeRule}`,
     `Without a mark the plugin compacts at ${thousands(limits.softTokens)} tokens. A \`/compact\` clears a \`boundary\` mark but not a \`busy\` one; Claude Code's own compaction clears either.`,
   ].join('\n')

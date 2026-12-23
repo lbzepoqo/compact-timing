@@ -40,6 +40,12 @@
       "description": "In pointer mode, when the mark has no focus, a focus under 200 characters, or the last shell command failed with error text and nothing committed after it, make a summary and add the pointer's parts after it (the focus, the user's requests, the open user steps, the files written, the uncommitted changes, the transcript path and the commits) instead of a pointer alone",
       "default": true
     },
+    "recallTool": {
+      "type": "boolean",
+      "title": "Recall tool",
+      "description": "Give the model a `recall` tool that searches this session's own transcript for what a compaction dropped, and name it in the handoff instead of asking the model to write a search script. Needs `node` or `bun` on the PATH",
+      "default": true
+    },
     "dynamicMode": {
       "type": "boolean",
       "title": "Dynamic mode",

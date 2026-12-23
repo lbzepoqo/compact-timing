@@ -47,6 +47,7 @@ import {
   worktreeListArguments,
   worktreePaths,
   writtenPath,
+  withRecall,
 } from '../hooks/register'
 
 const limits = { boundaryTokens: 200_000, softTokens: 300_000 }
@@ -1119,6 +1120,9 @@ test('pointer mode: a commit that printed git\'s commit line skips reading the r
   expect(pointer).not.toContain('Fixing the parser.')
 })
 
+// The `recall` tool is on by default, and a summary names it as the way to find the rest.
+const recallSearch = withRecall(transcriptSearch, 'mcp__compact-timing__recall')
+
 test('a summary of the main conversation is asked for the unfinished step, a subagent\'s is not', async ($, on) => {
   const seen = world(on, $)
   await start($)
@@ -1131,8 +1135,8 @@ test('a summary of the main conversation is asked for the unfinished step, a sub
   await $.session.compact({ trigger: 'manual', instructions: 'keep the plan', messages: messages.slice(0, 4) } as never)
   await $.session.compact({ trigger: 'auto', messages, agentId: 'a1' } as never)
   expect(seen.instructions[0]?.startsWith('The last shell command in the conversation failed and nothing was committed after it (Bash: bun test tabs)')).toBe(true)
-  expect(seen.instructions[0]?.endsWith(transcriptSearch)).toBe(true)
-  expect(seen.instructions[1]).toBe(`keep the plan\n\n${openUserSteps}\n\n${transcriptSearch}`)
+  expect(seen.instructions[0]?.endsWith(recallSearch)).toBe(true)
+  expect(seen.instructions[1]).toBe(`keep the plan\n\n${openUserSteps}\n\n${recallSearch}`)
   expect(seen.instructions[2]).toBe('')
 })
 
@@ -1191,10 +1195,10 @@ test('a /compact, typed or sent by a host such as T3 Code, keeps a busy step\'s 
   await setMark($, { state: 'busy', focus: 'Keep the failing test name.' })
   const messages = [{ role: 'user', text: 'x', toolUses: [] }]
   await $.session.compact({ trigger: 'manual', messages } as never)
-  expect(seen.instructions[0]).toBe(`${busyLead}\n\nKeep the failing test name.\n\n${openUserSteps}\n\n${transcriptSearch}`)
+  expect(seen.instructions[0]).toBe(`${busyLead}\n\nKeep the failing test name.\n\n${openUserSteps}\n\n${recallSearch}`)
   // The busy mark outlives that compaction, so the next one, with text of its own, still gets the focus.
   await $.session.compact({ trigger: 'manual', instructions: 'keep the plan', messages } as never)
-  expect(seen.instructions[1]).toBe(`keep the plan\n\n${busyLead}\n\nKeep the failing test name.\n\n${openUserSteps}\n\n${transcriptSearch}`)
+  expect(seen.instructions[1]).toBe(`keep the plan\n\n${busyLead}\n\nKeep the failing test name.\n\n${openUserSteps}\n\n${recallSearch}`)
 })
 
 test('Claude Code\'s own compaction clears a busy mark; a precompute keeps it', async ($, on) => {
@@ -1206,9 +1210,9 @@ test('Claude Code\'s own compaction clears a busy mark; a precompute keeps it', 
   await $.session.compact({ trigger: 'auto', messages } as never)
   await $.session.compact({ trigger: 'manual', messages } as never)
   const busyPart = `${busyLead}\n\nKeep the failing test name.`
-  expect(seen.instructions[0]).toBe(`${busyPart}\n\n${openUserSteps}\n\n${transcriptSearch}`)
-  expect(seen.instructions[1]).toBe(`${busyPart}\n\n${openUserSteps}\n\n${transcriptSearch}`)
-  expect(seen.instructions[2]).toBe(`${openUserSteps}\n\n${transcriptSearch}`)
+  expect(seen.instructions[0]).toBe(`${busyPart}\n\n${openUserSteps}\n\n${recallSearch}`)
+  expect(seen.instructions[1]).toBe(`${busyPart}\n\n${openUserSteps}\n\n${recallSearch}`)
+  expect(seen.instructions[2]).toBe(`${openUserSteps}\n\n${recallSearch}`)
 })
 
 test('a compaction clears a boundary mark', async ($, on) => {
@@ -1218,8 +1222,8 @@ test('a compaction clears a boundary mark', async ($, on) => {
   const messages = [{ role: 'user', text: 'x', toolUses: [] }]
   await $.session.compact({ trigger: 'auto', messages } as never)
   await $.session.compact({ trigger: 'auto', messages } as never)
-  expect(seen.instructions[0]).toBe(`Next: deploy.\n\n${openUserSteps}\n\n${transcriptSearch}`)
-  expect(seen.instructions[1]).toBe(`${openUserSteps}\n\n${transcriptSearch}`)
+  expect(seen.instructions[0]).toBe(`Next: deploy.\n\n${openUserSteps}\n\n${recallSearch}`)
+  expect(seen.instructions[1]).toBe(`${openUserSteps}\n\n${recallSearch}`)
 })
 
 
