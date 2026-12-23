@@ -154,14 +154,14 @@ const keepCommitCalls = ($: StateDollar, change: (value: string[]) => string[]) 
 // (no mode, no mark, no focus, no transcript path, a failure here) the same `/compact` makes a summary.
 function pointerStep($: EngineInterface, isAdaptive: boolean): PointerStep {
   return {
-    prepare: async (marked, tokens, usage) => {
+    prepare: async (marked, tokens, usage, forced) => {
       let parts: PointerParts | null = null
       if (marked?.state === 'boundary') {
         try {
           const path = await read($, transcriptPath)
           if (!path) {
             $.ui.log('compact-timing: pointer mode has no transcript path for this session, so this compaction makes a summary')
-          } else if (!marked.focus && !isAdaptive) {
+          } else if (!marked.focus && !isAdaptive && !forced) {
             // Without a focus the pointer would hold no goal and no next step: the summary keeps more. Adaptive pointer
             // mode makes that summary itself and adds the other parts after it.
             $.ui.log('compact-timing: the boundary mark has no focus, so this compaction makes a summary instead of a pointer')
@@ -189,6 +189,7 @@ function pointerStep($: EngineInterface, isAdaptive: boolean): PointerStep {
               uncommitted: isGitAnswer(status) || isGitAnswer(run) ? uncommittedText(status, directory) : '',
               transcriptPath: path,
               commits: commitsText(run, directory, since),
+              ...(forced ? { forced } : {}),
             }
           }
         } catch (error) {
@@ -506,7 +507,7 @@ export const register: Register = (on, options) => {
       // A stored value of another shape finds no commit by the reflog rather than costing the digest.
       const committed = Array.isArray(commits) ? commits.filter(id => typeof id === 'string') : []
       if (own === 'pending' && parts) {
-        const reason = isAdaptive ? summaryReason(parts.focus, e.messages, markTool) : null
+        const reason = parts.forced ?? (isAdaptive ? summaryReason(parts.focus, e.messages, markTool) : null)
         if (reason === null)
           pointed = { messages: [{ role: 'user', text: pointerText(parts, lastReply(e.messages), workPart(e.messages, markTool, committed)), toolUses: [] }] }
         else handoff = { reason, text: handoffText(parts, reason) }

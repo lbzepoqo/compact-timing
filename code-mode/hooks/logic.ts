@@ -33,6 +33,8 @@ export type PointerParts = {
   uncommitted: string
   transcriptPath: string
   commits: string
+  // Dynamic mode: why this compaction must make a summary. The parts are then added after it.
+  forced?: string
 }
 // Pointer mode: the user's requests and the files written, which the focus may paraphrase or leave out. Recorded as the
 // session runs, because the plugin cannot read a long transcript (`$.fs.read` stops at 4 MiB). A `/clear` starts it over.
@@ -1218,7 +1220,7 @@ export const pointerText = (parts: PointerParts, reply: string, work: string) =>
  */
 export const handoffText = (parts: PointerParts, reason: string) =>
   [
-    `compact-timing: an automatic message from a plugin, not written by the user. The plugin made the summary just before this message instead of a pointer because ${reason}, and added this message: the parts of the pointer a summary paraphrases or cannot know. You wrote the focus and the open steps; the plugin added the user's requests, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits.`,
+    `compact-timing: an automatic message from a plugin, not written by the user. The plugin made the summary just before this message instead of a pointer because ${reason}, and added this message: the parts of the pointer a summary paraphrases or cannot know. ${parts.forced ? 'The focus and the open steps may be the plugin\'s own guess from recent messages: where they disagree with the summary, trust the summary. The plugin also added' : 'You wrote the focus and the open steps; the plugin added'} the user's requests, the files written${parts.uncommitted ? ', the uncommitted changes' : ''}, the transcript path and the commits.`,
     ...pointerSections(parts, []),
   ].join('\n\n')
 
@@ -1226,7 +1228,7 @@ export const handoffText = (parts: PointerParts, reason: string) =>
 const pointerSections = (parts: PointerParts, middle: readonly string[]) => [
   `## Focus\n${parts.focus || 'None given.'}`,
   `## The user's requests\nVerbatim, oldest first; a later request can change an earlier one.\n${parts.requests}`,
-  `## Open steps you gave the user\n${parts.userSteps || 'None listed.'}`,
+  `## Open steps you gave the user\n${parts.userSteps || (parts.forced ? 'Not listed: see the summary.' : 'None listed.')}`,
   ...middle,
   `## Files written this session with Write, Edit or NotebookEdit\nFiles changed through Bash are not listed.\n${parts.files}`,
   // Left out where git answers neither question, as outside a repository: the commits part already says why.
@@ -1494,7 +1496,7 @@ type SessionUsage = Awaited<ReturnType<EngineInterface['session']['usage']>>
 /** What pointer mode adds to the stored outcome of the plugin's own compaction. */
 export type PointerOutcome = Omit<Exclude<OwnCompact, 'pending' | null>, 'skip'>
 
-export type PointerStep = { prepare: (marked: Mark | null, tokens: number, usage: SessionUsage) => Promise<boolean>; clear: () => Promise<void> }
+export type PointerStep = { prepare: (marked: Mark | null, tokens: number, usage: SessionUsage, forced?: string) => Promise<boolean>; clear: () => Promise<void> }
 
 /**
  * The main conversation's end of a turn: settles the mark, and when it calls for a compaction runs the plugin's own

@@ -607,8 +607,9 @@ test('dynamic mode: surgical partial compaction keeps Task 2 verbatim via handle
   const installed = seen.compactedMessages[0]!
   expect(installed[0]?.text).toContain('Compacted earlier work (4 messages; kept 2 recent messages verbatim)')
   expect(installed[0]?.text).toContain('SUMMARY(4)')
-  expect(installed.slice(1).map(m => m.handle)).toEqual(['h4', 'h5'])
-  expect(installed[1]?.text).toBe('Now switch to debugging the Discord bot crash')
+  expect(installed[1]?.text).toContain('because the plugin chose this point itself (topic-shift')
+  expect(installed.slice(2).map(m => m.handle)).toEqual(['h4', 'h5'])
+  expect(installed[2]?.text).toBe('Now switch to debugging the Discord bot crash')
 })
 
 test('dynamic mode: summary_only topic shift below boundaryCutoff records split without promising turn-end compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
@@ -772,6 +773,24 @@ test('regression: dynamicCompactArgs preserves userSteps, and unverified automat
   expect(seen.compactedMessages).toHaveLength(1)
   expect(seen.summarizedInputs).toHaveLength(1)
   expect(seen.compactedMessages[0]?.[0]?.text).not.toContain('in pointer mode')
+  // The pointer's parts come after the summary, and do not claim the model set a mark.
+  const handoff = seen.compactedMessages[0]?.[1]?.text ?? ''
+  expect(handoff).toContain('because the plugin chose this point itself (auto-commit-boundary)')
+  expect(handoff).toContain(transcript)
+  expect(handoff).toContain('Not listed: see the summary.')
+  expect(handoff).toContain('trust the summary')
+  expect(handoff).not.toContain('You wrote the focus')
+})
+
+test('regression: a forced summary is never replaced by the pointer alone with adaptivePointer off', { options: { dynamicMode: true, pointerMode: true, adaptivePointer: false, sidecarJudge: false } }, async ($, on) => {
+  const messages = [msg('user', 'Run setup', 'h0'), msg('assistant', 'Done! Run `npm run seed`', 'h1')]
+  const seen = dynamicWorld(on, $, { tokens: 210_000, messages })
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await $.classic.SessionStart({ source: 'startup', transcript_path: transcript })
+  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'boundary', tool_use_id: 'm1' } as never)
+  await finishTurn($)
+  expect(seen.compactedMessages[0]?.[0]?.text).toContain('SUMMARY(')
+  expect(seen.compactedMessages[0]?.[1]?.text).toContain(transcript)
 })
 
 test('regression: delegated T3CODE_THREAD_ID blocks idle pre-compaction even if state read fails', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
@@ -1069,6 +1088,10 @@ test('regression (re-review #5): omitted userSteps forces summary in dynamic poi
   await finishTurn($)
   expect(seen.summarizedInputs).toHaveLength(1)
   expect(seen.compactedMessages[0]?.[0]?.text).toContain('SUMMARY(')
+  const handoff = seen.compactedMessages[0]?.[1]?.text ?? ''
+  expect(handoff).toContain('because the mark did not list the open user steps')
+  expect(handoff).toContain('Completed setup. ' + 'x'.repeat(220))
+  expect(handoff).toContain('Not listed: see the summary.')
 
   await $.tool.call({
     tool: 'mcp__compact-timing__mark',

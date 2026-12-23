@@ -1930,6 +1930,10 @@ export async function onDynamicPromptSubmit(
     : `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Below the ${thousands(topicShiftCutoff)} compaction threshold, so nothing will compact unless this turn reaches it.`
 }
 
+/** Why a dynamic compaction without listed user steps makes a summary, for the message added after it. */
+const forcedSummary = (reason: string) =>
+  reason.startsWith('manual-boundary') ? 'the mark did not list the open user steps' : `the plugin chose this point itself (${reason})`
+
 /** Shared compaction runner used by both turn-end and idle cache-expiry pre-compaction. */
 async function executeDynamicCompact(
   $: EngineInterface,
@@ -1959,8 +1963,9 @@ async function executeDynamicCompact(
     const isResumeShown = opts.resume && !fromAgentNow
     const kind = opts.partialSpec ? 'partially compacting' : 'compacting'
     // Prepare pointer parts first (before arming `pending` or toasting) so an idle guard can still abort cleanly.
-    const shouldPreparePointer = opts.pointerStep !== undefined && !opts.forceSummary
-    const isPrepared = shouldPreparePointer ? await opts.pointerStep!.prepare(opts.effectiveMark, opts.tokens, opts.usage) : false
+    // A forced summary gets them too: they are added after it.
+    const forced = opts.forceSummary ? forcedSummary(opts.reason) : undefined
+    const isPrepared = opts.pointerStep ? await opts.pointerStep.prepare(opts.effectiveMark, opts.tokens, opts.usage, forced) : false
     let outcome: OwnCompact = null
     let dispatched = false
     try {
@@ -2287,7 +2292,7 @@ export async function applyPartialCompaction(
 
   if (opts.isPointerMode && opts.pointerParts) {
     const reason = pendingPartial.forceSummary
-      ? 'open user steps were not verified by the model or judge'
+      ? (opts.pointerParts.forced ?? 'the open user steps were not listed')
       : opts.isAdaptive
         ? summaryReason(opts.pointerParts.focus, oldSlice, opts.markTool)
         : null
