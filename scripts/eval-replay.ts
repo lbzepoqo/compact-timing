@@ -40,7 +40,6 @@ import {
   isDryRunCommit,
   isReadOnlyShellCommand,
   mergeKeywords,
-  shouldIdlePreCompact,
   shouldRunTurnJudge,
   shouldSynthesizeForkFocus,
   topicShiftCandidate,
@@ -514,7 +513,7 @@ interface BucketMetrics {
   steps: number
   stepsOver100k: number
   stepsOver200k: number
-  compactions: { total: number; fullPointer: number; fullSummary: number; partialPointer: number; partialSummary: number; softNoMark: number; autoHard: number }
+  compactions: { total: number; fullPointer: number; fullSummary: number; softNoMark: number; autoHard: number }
   mistimed: { midDebuggingCuts: number; blindFallbacks: number; missedNonCommitBoundaries: number; total: number }
   weightedTokens: { main: number; summarizer: number; sidecar: number; total: number }
   sidecarCalls: number
@@ -525,7 +524,7 @@ function emptyBucket(): BucketMetrics {
     steps: 0,
     stepsOver100k: 0,
     stepsOver200k: 0,
-    compactions: { total: 0, fullPointer: 0, fullSummary: 0, partialPointer: 0, partialSummary: 0, softNoMark: 0, autoHard: 0 },
+    compactions: { total: 0, fullPointer: 0, fullSummary: 0, softNoMark: 0, autoHard: 0 },
     mistimed: { midDebuggingCuts: 0, blindFallbacks: 0, missedNonCommitBoundaries: 0, total: 0 },
     weightedTokens: { main: 0, summarizer: 0, sidecar: 0, total: 0 },
     sidecarCalls: 0,
@@ -698,13 +697,13 @@ function detNoise(seed: string): number {
 
 /**
  * Simulates the dynamic controller from `code-mode/hooks/dynamic.ts` over the same corpus.
- * - `useSidecar: false`: pure 0-API-cost deterministic signals + cache-aware thresholds + partial compaction.
+ * - `useSidecar: false`: pure 0-API-cost deterministic signals + cache-aware thresholds.
  * - `useSidecar: true`: adds conservative noisy simulation of `$.model.fork` (warm) / Haiku digest (cold)
  *   and Haiku `prompt.submit` topic-shift scoring, charging FULL Anthropic-weighted sidecar token cost.
  */
 function simulateDynamic(
   sessions: readonly SessionTimeline[],
-  opts: { name: string; stripMarks: boolean; useSidecar: boolean; partialCompact: boolean },
+  opts: { name: string; stripMarks: boolean; useSidecar: boolean },
 ): PolicyResult {
   const long = emptyBucket()
   const short = emptyBucket()
@@ -727,7 +726,6 @@ function simulateDynamic(
     let cacheValid = false
     let currentMark: Mark | null = null
     let dyn: DynamicState = { ...emptyDynamicState }
-    let messageCount = 0
     let pendingMissedBoundarySteps = -1
     let activeToolResultTokens = 0
     const haikuRatio = haikuCostRatio(s.model)
@@ -769,13 +767,6 @@ function simulateDynamic(
           if (isShift) {
             dyn = {
               ...dyn,
-              lastSplit: {
-                messageIndex: Math.max(2, messageCount),
-                tokensAtSplit: Math.max(0, simTokens - s.baseTokens),
-                kind: 'topic_shift',
-                summary: `Topic shift: ${cand.reason}`,
-                at: nowStart,
-              },
               pendingTopicShift: { relevance: 'summary_only', isNewTask: true, reason: cand.reason, at: nowStart },
               stretchKeywords: extractStretchKeywords(t.userText),
             }
@@ -791,14 +782,11 @@ function simulateDynamic(
         }
       }
 
-      messageCount += 1 // user prompt message
-      const turnStartTokens = simTokens
       let nudgedInTurn = false
       let nudgeCountdown = -1
 
       for (const st of t.steps) {
         bucket.steps++
-        messageCount += 2 // assistant + tool_result
         const nextTokens = simTokens + st.rawDelta
         const cold = !cacheValid || (prevStepTs > 0 && st.ts - prevStepTs > prevTtlMs)
         const writeWeight = st.ttlMs >= 3_600_000 ? WEIGHT_CACHE_WRITE_1H : WEIGHT_CACHE_WRITE_5M
@@ -826,10 +814,9 @@ function simulateDynamic(
           if (st.markCall.state === 'busy') {
             dyn = {
               ...dyn,
-              busySetAt: Math.max(st.ts, (dyn.lastSplit?.at ?? 0) + 1, (dyn.pendingTopicShift?.at ?? 0) + 1),
+              busySetAt: Math.max(st.ts, (dyn.commitAt ?? 0) + 1, (dyn.pendingTopicShift?.at ?? 0) + 1),
               commitInTurn: false,
               pendingTopicShift: null,
-              phase: dyn.phase === 'boundary' ? 'working' : dyn.phase,
             }
           }
         }
@@ -840,14 +827,8 @@ function simulateDynamic(
             ...dyn,
             commitInTurn: true,
             recentFailure: false,
-            phase: 'boundary',
-            lastSplit: {
-              messageIndex: Math.max(2, messageCount),
-              tokensAtSplit: Math.max(0, simTokens - s.baseTokens),
-              kind: 'commit',
-              summary: 'Committed work',
-              at: st.ts,
-            },
+            phase: 'working',
+            commitAt: st.ts,
             stretchKeywords: [],
           }
         } else if (st.shellFailedWithText) {
@@ -886,7 +867,6 @@ function simulateDynamic(
           currentMark = null
           nudgedInTurn = false
           dyn = { ...emptyDynamicState, lastActivityAt: st.ts }
-          messageCount = 2
           pendingMissedBoundarySteps = -1
           continue
         }
@@ -919,7 +899,6 @@ function simulateDynamic(
           nudgedInTurn = false
           nudgeCountdown = -1
           dyn = { ...emptyDynamicState, lastActivityAt: st.ts }
-          messageCount = 2
           pendingMissedBoundarySteps = -1
         }
       }
@@ -929,12 +908,10 @@ function simulateDynamic(
         ...dyn,
         stretchKeywords: mergeKeywords(dyn.stretchKeywords, t.gtKeywords.slice(0, 12)),
         lastActivityAt: t.endTs || prevStepTs,
-        turnsSinceCompact: dyn.turnsSinceCompact + 1,
       }
 
       // End-of-turn cache & threshold evaluation
       const nowEnd = t.endTs || prevStepTs
-      const nextTurnGapMs = s.turns[t.index + 1]?.startTs && nowEnd > 0 ? s.turns[t.index + 1]!.startTs - nowEnd : 0
       // At turn end, promptCache is warm right after the response (remainingMs = prevTtlMs > 180s cutoff for both 5m and 1h TTLs).
       const cacheAtEnd: CacheStatus = {
         isWarm: cacheValid,
@@ -965,18 +942,18 @@ function simulateDynamic(
         const roll = detNoise(`judge:${s.id}:${t.index}`)
         if (t.gtUnfinishedFailure) {
           judge = roll < 0.92
-            ? { state: 'mid_debugging', keepFromLastUserTurns: 1, focus: 'Active debugging', userSteps: '' }
-            : { state: 'active_work', keepFromLastUserTurns: 0, focus: '', userSteps: '' }
+            ? { state: 'mid_debugging', focus: 'Active debugging', userSteps: '' }
+            : { state: 'active_work', focus: '', userSteps: '' }
         } else if (t.gtNonCommitBoundary || t.gtHasCommit) {
           judge = roll < 0.90
-            ? { state: 'task_done', keepFromLastUserTurns: 0, focus: 'x'.repeat(240), userSteps: '' }
-            : { state: 'active_work', keepFromLastUserTurns: 0, focus: '', userSteps: '' }
+            ? { state: 'task_done', focus: 'x'.repeat(240), userSteps: '' }
+            : { state: 'active_work', focus: '', userSteps: '' }
         } else {
           judge = roll < 0.05
-            ? { state: 'milestone_saved', keepFromLastUserTurns: 1, focus: 'x'.repeat(220), userSteps: '' }
-            : { state: 'active_work', keepFromLastUserTurns: 0, focus: '', userSteps: '' }
+            ? { state: 'milestone_saved', focus: 'x'.repeat(220), userSteps: '' }
+            : { state: 'active_work', focus: '', userSteps: '' }
         }
-        dyn = applyJudgeToState(dyn, judge, messageCount, simTokens, s.baseTokens, nowEnd)
+        dyn = applyJudgeToState(dyn, judge, simTokens, nowEnd)
       }
 
       // Zero-cooperation detection accuracy on non-commit boundaries and debugging turns
@@ -1000,20 +977,10 @@ function simulateDynamic(
         thresholds: thresholdsEnd,
         cache: cacheAtEnd,
         judge,
-        partialCompact: opts.partialCompact,
       })
       currentMark = decision.nextMark
 
-      // Model realistic partial split availability (mirrors safeSplitIndex requiring >=2 user turns / >=4 msgs)
-      const canSplitPartial = messageCount >= 4 && t.index > 0
-      const resolvedAction =
-        decision.action === 'compact_partial' && !canSplitPartial
-          ? decision.skipOnMissingSplit
-            ? 'none'
-            : 'compact_full'
-          : decision.action
-
-      if (resolvedAction === 'compact_full') {
+      if (decision.action === 'compact') {
         bucket.compactions.total++
         const isBlind = decision.reason.startsWith('dynamic-soft')
         if (isBlind) {
@@ -1048,113 +1015,12 @@ function simulateDynamic(
         }
         activeToolResultTokens = 0
         cacheValid = false
-        messageCount = 2
         dyn = { ...emptyDynamicState, lastActivityAt: nowEnd }
-        pendingMissedBoundarySteps = -1
-      } else if (resolvedAction === 'compact_partial') {
-        bucket.compactions.total++
-        // Partial compaction keeps active tail verbatim (either post-split or current turn)
-        const deadTokens =
-          decision.splitMessageIndex !== undefined && dyn.lastSplit
-            ? Math.min(Math.max(0, simTokens - s.baseTokens), dyn.lastSplit.tokensAtSplit)
-            : Math.max(0, turnStartTokens - s.baseTokens)
-        const activeTailTokens = Math.max(4_000, Math.min(simTokens - s.baseTokens - deadTokens, 45_000))
-        const hasVerified = decision.hasVerifiedUserSteps === true
-        let focusLen = decision.effectiveMark?.focus.trim().length ?? 0
-        if (shouldSynthesizeForkFocus(true, decision.effectiveMark, cacheAtEnd, opts.useSidecar, hasVerified)) {
-          bucket.sidecarCalls++
-          bucket.weightedTokens.sidecar += haikuRatio * (2_200 * WEIGHT_INPUT + 220 * WEIGHT_OUTPUT)
-          focusLen = Math.max(focusLen, 300)
-        }
-        const usesPointer =
-          decision.effectiveMark?.state === 'boundary' &&
-          !decision.reason.startsWith('dynamic-soft') &&
-          hasVerified &&
-          focusLen >= 200
-        if (usesPointer) {
-          bucket.compactions.partialPointer++
-          simTokens = s.baseTokens + 3_500 + activeTailTokens
-        } else {
-          bucket.compactions.partialSummary++
-          bucket.weightedTokens.summarizer += deadTokens * WEIGHT_CACHE_READ + 2_500 * WEIGHT_OUTPUT
-          simTokens = s.baseTokens + 10_000 + activeTailTokens
-        }
-        // Notice: partial compaction does NOT count as a mid-debugging cut because the active failing turn stays verbatim!
-        if (decision.reason.startsWith('dynamic-soft')) {
-          bucket.compactions.softNoMark++
-          bucket.mistimed.blindFallbacks++
-          bucket.mistimed.total++
-        }
-        activeToolResultTokens = Math.round(activeToolResultTokens * 0.25)
-        cacheValid = false
-        messageCount = 4
-        dyn = {
-          ...dyn,
-          lastSplit: null,
-          pendingTopicShift: null,
-          turnsSinceCompact: 0,
-          commitInTurn: false,
-          lastActivityAt: nowEnd,
-        }
         pendingMissedBoundarySteps = -1
       } else {
         // Not compacted this turn: check if a non-commit boundary was left uncompacted past warmBoundaryTokens
         if (t.gtNonCommitBoundary && simTokens >= thresholdsEnd.warmBoundaryTokens && pendingMissedBoundarySteps < 0) {
           pendingMissedBoundarySteps = 0
-        }
-        // Idle cache-expiry pre-compaction (`$.clock.after(expiresAt - 120_000)`):
-        // If the session sits idle until 2 minutes before cache expiry, the timer fires while the cache is still warm.
-        // Only on a 1-hour cache, as in `armIdleCacheTimer`.
-        if (prevTtlMs >= 3_600_000 && nextTurnGapMs >= prevTtlMs - 120_000) {
-          const idle = shouldIdlePreCompact({
-            currentMark,
-            state: dyn,
-            tokens: simTokens,
-            thresholds: thresholdsEnd,
-            isFromAgent: t.isFromAgent,
-            partialCompact: opts.partialCompact,
-          })
-          const isProtectedIdle =
-            currentMark?.state === 'busy' || dyn.recentFailure || dyn.phase === 'debugging' || dyn.phase === 'waiting'
-          const idleCanPartial = idle.partial && canSplitPartial
-          if (idle.compact && (!idle.partial || idleCanPartial || !isProtectedIdle)) {
-            bucket.compactions.total++
-            // Runtime allows idle pointer-only ONLY when an explicit boundary mark stated `userSteps`.
-            const idlePointer =
-              currentMark?.state === 'boundary' &&
-              typeof currentMark.userSteps === 'string' &&
-              currentMark.userSteps.trim().length > 0 &&
-              currentMark.focus.trim().length >= 200 &&
-              !t.gtUnfinishedFailure
-            if (idleCanPartial) {
-              const deadTokens =
-                idle.splitMessageIndex !== undefined && dyn.lastSplit
-                  ? Math.min(Math.max(0, simTokens - s.baseTokens), dyn.lastSplit.tokensAtSplit)
-                  : Math.max(0, turnStartTokens - s.baseTokens)
-              const activeTailTokens = Math.max(4_000, Math.min(simTokens - s.baseTokens - deadTokens, 40_000))
-              if (idlePointer) {
-                bucket.compactions.partialPointer++
-                simTokens = s.baseTokens + 3_500 + activeTailTokens
-              } else {
-                bucket.compactions.partialSummary++
-                bucket.weightedTokens.summarizer += deadTokens * WEIGHT_CACHE_READ + 2_500 * WEIGHT_OUTPUT
-                simTokens = s.baseTokens + 10_000 + activeTailTokens
-              }
-            } else {
-              if (idlePointer) {
-                bucket.compactions.fullPointer++
-                simTokens = s.baseTokens + 3_500
-              } else {
-                bucket.compactions.fullSummary++
-                bucket.weightedTokens.summarizer += simTokens * WEIGHT_CACHE_READ + 3_000 * WEIGHT_OUTPUT
-                simTokens = s.baseTokens + 12_000
-              }
-            }
-            activeToolResultTokens = Math.round(activeToolResultTokens * 0.2)
-            cacheValid = false
-            dyn = { ...dyn, lastSplit: null, pendingTopicShift: null, turnsSinceCompact: 0, commitInTurn: false }
-            pendingMissedBoundarySteps = -1
-          }
         }
       }
     }
@@ -1200,10 +1066,10 @@ for (const f of files) {
 
 const baseline = simulateBaseline(sessions, false)
 const baselineNoMark = simulateBaseline(sessions, true)
-const dynDet = simulateDynamic(sessions, { name: 'dynamic-v2-det', stripMarks: false, useSidecar: false, partialCompact: true })
-const dynSidecar = simulateDynamic(sessions, { name: 'dynamic-v2-sidecar', stripMarks: false, useSidecar: true, partialCompact: true })
-const dynDetNoMark = simulateDynamic(sessions, { name: 'dynamic-v2-det-no-mark', stripMarks: true, useSidecar: false, partialCompact: true })
-const dynSidecarNoMark = simulateDynamic(sessions, { name: 'dynamic-v2-sidecar-no-mark', stripMarks: true, useSidecar: true, partialCompact: true })
+const dynDet = simulateDynamic(sessions, { name: 'dynamic-v2-det', stripMarks: false, useSidecar: false })
+const dynSidecar = simulateDynamic(sessions, { name: 'dynamic-v2-sidecar', stripMarks: false, useSidecar: true })
+const dynDetNoMark = simulateDynamic(sessions, { name: 'dynamic-v2-det-no-mark', stripMarks: true, useSidecar: false })
+const dynSidecarNoMark = simulateDynamic(sessions, { name: 'dynamic-v2-sidecar-no-mark', stripMarks: true, useSidecar: true })
 
 // Corpus ground-truth summary
 let gtCommits = 0
@@ -1266,7 +1132,7 @@ if (JSON_OUT) {
     console.log(`=== ${r.policy} ===`)
     console.log(`  Long (${r.sessions.long} sessions, ${r.long.steps} steps):`)
     console.log(`    steps >=100k: ${r.long.stepsOver100k} | >=200k: ${r.long.stepsOver200k}`)
-    console.log(`    compactions: ${r.long.compactions.total} (ptr:${r.long.compactions.fullPointer} sum:${r.long.compactions.fullSummary} partialPtr:${r.long.compactions.partialPointer} partialSum:${r.long.compactions.partialSummary} softNoMark:${r.long.compactions.softNoMark} auto:${r.long.compactions.autoHard})`)
+    console.log(`    compactions: ${r.long.compactions.total} (ptr:${r.long.compactions.fullPointer} sum:${r.long.compactions.fullSummary} softNoMark:${r.long.compactions.softNoMark} auto:${r.long.compactions.autoHard})`)
     console.log(`    mistimed: ${r.long.mistimed.total} (${misDelta >= 0 ? '+' : ''}${misDelta.toFixed(1)}% vs base) [midDebug:${r.long.mistimed.midDebuggingCuts} blind:${r.long.mistimed.blindFallbacks} missedNonCommit:${r.long.mistimed.missedNonCommitBoundaries}]`)
     console.log(`    weighted tokens: ${(r.long.weightedTokens.total / 1e6).toFixed(2)}M (${tokDelta >= 0 ? '+' : ''}${tokDelta.toFixed(1)}% vs base) [main:${(r.long.weightedTokens.main / 1e6).toFixed(2)}M sum:${(r.long.weightedTokens.summarizer / 1e6).toFixed(2)}M sidecar:${(r.long.weightedTokens.sidecar / 1e6).toFixed(2)}M, sidecarCalls:${r.long.sidecarCalls}]`)
     if (r.zeroCoopDetection) {

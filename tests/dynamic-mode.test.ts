@@ -20,8 +20,6 @@ import {
   readCacheStatus,
   restoredDynamicState,
   runForkHandoff,
-  safeSplitIndex,
-  shouldIdlePreCompact,
   shouldRunTurnJudge,
   shouldSynthesizeForkFocus,
   topicShiftCandidate,
@@ -53,11 +51,8 @@ test('effectiveThresholds adapts to 200k, 400k, and tool-bloat windows while sta
   expect(t400.floorTokens).toBe(120_000)
   expect(t400.coldBoundaryTokens).toBe(180_000)
   expect(t400.warmBoundaryTokens).toBe(200_000)
-  expect(t400.partialTriggerTokens).toBe(240_000)
   expect(t400.nudgeTokens).toBe(280_000)
   expect(t400.softTokens).toBe(300_000)
-  expect(t400.minDeadTokens).toBe(72_000)
-  expect(t400.isToolBloat).toBe(false)
 
   // Smaller 200k model window compresses thresholds proportionally while preserving ordering.
   const t200 = effectiveThresholds(limits, { window: 200_000 })
@@ -67,7 +62,7 @@ test('effectiveThresholds adapts to 200k, 400k, and tool-bloat windows while sta
   expect(t200.warmBoundaryTokens).toBeLessThan(t400.warmBoundaryTokens)
   expect(t200.softTokens).toBeLessThan(t400.softTokens)
 
-  // High tool-result bloat (>55% of message tokens) lowers boundary/partial thresholds by 10%.
+  // High tool-result bloat (>55% of message tokens) lowers boundary and nudge thresholds by 10%.
   const bloated = effectiveThresholds(limits, {
     autoCompactThreshold: 400_000,
     breakdown: {
@@ -85,46 +80,27 @@ test('effectiveThresholds adapts to 200k, 400k, and tool-bloat windows while sta
       },
     } as never,
   })
-  expect(bloated.isToolBloat).toBe(true)
   expect(bloated.coldBoundaryTokens).toBe(162_000)
   expect(bloated.warmBoundaryTokens).toBe(180_000)
-  expect(bloated.partialTriggerTokens).toBe(216_000)
   expect(bloated.nudgeTokens).toBe(252_000)
   expect(hasToolResultBloat(undefined)).toBe(false)
 
-  // Verify ordering and reachable minDeadTokens across 500k, 1M, custom limits, and bloated 200k windows.
+  // Verify ordering across 500k, 1M, custom limits, and bloated 200k windows.
   const checkLadder = (t: ReturnType<typeof effectiveThresholds>) => {
     expect(t.floorTokens).toBeLessThanOrEqual(t.coldBoundaryTokens)
     expect(t.coldBoundaryTokens).toBeLessThanOrEqual(t.warmBoundaryTokens)
-    expect(t.warmBoundaryTokens).toBeLessThanOrEqual(t.partialTriggerTokens)
-    expect(t.partialTriggerTokens).toBeLessThanOrEqual(t.nudgeTokens)
+    expect(t.warmBoundaryTokens).toBeLessThanOrEqual(t.nudgeTokens)
     expect(t.nudgeTokens).toBeLessThanOrEqual(t.softTokens)
-    expect(t.minDeadTokens).toBeLessThan(t.warmBoundaryTokens - 35_000)
   }
 
   const t500 = effectiveThresholds(limits, { autoCompactThreshold: 500_000 })
   checkLadder(t500)
   expect(t500.floorTokens).toBe(150_000)
   expect(t500.warmBoundaryTokens).toBe(200_000)
-  expect(t500.minDeadTokens).toBe(90_000)
 
   const t1m = effectiveThresholds(limits, { autoCompactThreshold: 1_000_000 })
   checkLadder(t1m)
   expect(t1m.warmBoundaryTokens).toBe(200_000)
-  expect(t1m.minDeadTokens).toBe(99_000)
-  // On a 1M ceiling with default 200k boundary, a split recorded below 200k (~155k dead) must still be trimmable during debugging!
-  expect(
-    dynamicTurnDecision({
-      currentMark: null,
-      state: { ...emptyDynamicState, recentFailure: true, lastSplit: { messageIndex: 6, tokensAtSplit: 155_000, kind: 'commit', summary: 'Task 1', at: 1 } },
-      tokens: 320_000,
-      isAborted: false,
-      thresholds: t1m,
-      cache: warmCache,
-      judge: null,
-      partialCompact: true,
-    }),
-  ).toMatchObject({ action: 'compact_partial', splitMessageIndex: 6 })
 
   const tCustom120 = effectiveThresholds({ boundaryTokens: 120_000, softTokens: 200_000 }, { autoCompactThreshold: 400_000 })
   checkLadder(tCustom120)
@@ -153,7 +129,6 @@ test('effectiveThresholds adapts to 200k, 400k, and tool-bloat windows while sta
     } as never,
   })
   checkLadder(bloated200)
-  expect(bloated200.isToolBloat).toBe(true)
   expect(bloated200.warmBoundaryTokens).toBeLessThan(t200.warmBoundaryTokens)
 })
 
@@ -222,26 +197,23 @@ test('verdict parsers handle plain JSON, fenced JSON, and reject malformed repli
   expect(parseTopicShiftVerdict('{"relevance":"bogus","isNewTask":true,"reason":"x"}', 100)).toBe(null)
   expect(parseTopicShiftVerdict('not json', 100)).toBe(null)
 
-  expect(parseForkJudgeVerdict('{"state":"task_done","keepFromLastUserTurns":0,"focus":"Done","userSteps":""}')).toEqual({
+  expect(parseForkJudgeVerdict('{"state":"task_done","focus":"Done","userSteps":""}')).toEqual({
     state: 'task_done',
-    keepFromLastUserTurns: 0,
     focus: 'Done',
     userSteps: '',
   })
-  expect(parseForkJudgeVerdict('{"state":"mid_debugging","keepFromLastUserTurns":99,"focus":"Err","userSteps":"run test"}')).toEqual({
+  expect(parseForkJudgeVerdict('{"state":"mid_debugging","focus":"Err","userSteps":"run test"}')).toEqual({
     state: 'mid_debugging',
-    keepFromLastUserTurns: 5,
     focus: 'Err',
     userSteps: 'run test',
   })
   expect(parseForkJudgeVerdict('{"state":"unknown"}')).toBe(null)
 })
 
-test('dynamicTurnDecision protects active debugging, trims dead pre-split weight, compacts on cold cache earlier, and clears stale busy on commit/topic shift', () => {
+test('dynamicTurnDecision protects active debugging, compacts on cold cache earlier, and clears stale busy on commit/topic shift', () => {
   const thresholds = effectiveThresholds(limits, { autoCompactThreshold: 400_000 })
-  const richSplit = { messageIndex: 8, tokensAtSplit: 100_000, kind: 'commit' as const, summary: 'Task A committed', at: 1 }
 
-  // Active debugging with NO split: never full-wipes even at 300k!
+  // Active debugging: never full-wipes even at 300k!
   expect(
     dynamicTurnDecision({
       currentMark: null,
@@ -251,23 +223,8 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }).action,
   ).toBe('none')
-
-  // Active debugging WITH an earlier rich split: surgically partial-trims dead Task A while keeping Task B verbatim!
-  expect(
-    dynamicTurnDecision({
-      currentMark: null,
-      state: { ...emptyDynamicState, recentFailure: true, lastSplit: richSplit },
-      tokens: 250_000,
-      isAborted: false,
-      thresholds,
-      cache: warmCache,
-      judge: null,
-      partialCompact: true,
-    }),
-  ).toMatchObject({ action: 'compact_partial', splitMessageIndex: 8 })
 
   // Commit boundary compacts at coldBoundaryTokens (180k) when cache is expiring, holds off when warm until 200k.
   expect(
@@ -279,7 +236,6 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }).action,
   ).toBe('none')
   expect(
@@ -291,11 +247,10 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: expiringCache,
       judge: null,
-      partialCompact: true,
     }).action,
-  ).toBe('compact_full')
+  ).toBe('compact')
 
-  // Unrelated topic shift can still shed dead prior context from floorTokens (120k), while summary_only waits for boundaryCutoff.
+  // Unrelated topic shift compacts from floorTokens (120k), while summary_only waits for boundaryCutoff.
   expect(
     dynamicTurnDecision({
       currentMark: null,
@@ -305,9 +260,8 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }),
-  ).toMatchObject({ action: 'compact_partial', reason: 'topic-shift-keep-latest(unrelated)' })
+  ).toMatchObject({ action: 'compact', reason: 'topic-shift-unrelated' })
   expect(
     dynamicTurnDecision({
       currentMark: null,
@@ -317,7 +271,6 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }).action,
   ).toBe('none')
 
@@ -331,11 +284,10 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }),
-  ).toMatchObject({ action: 'compact_full', nextMark: null })
+  ).toMatchObject({ action: 'compact', nextMark: null })
 
-  // Active `busy` mark WITHOUT commit/topic shift stays protected (only partial-trims dead prefix if richSplit exists).
+  // Active `busy` mark WITHOUT commit/topic shift stays protected.
   expect(
     dynamicTurnDecision({
       currentMark: { state: 'busy', focus: 'active bug', resume: false },
@@ -345,30 +297,11 @@ test('dynamicTurnDecision protects active debugging, trims dead pre-split weight
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }),
   ).toMatchObject({ action: 'none', nextMark: { state: 'busy', focus: 'active bug', resume: false } })
 })
 
-test('safeSplitIndex snaps to a clean user turn, never splits tool_use/tool_result, and requires engine handles', () => {
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1: build the parser ' + 'a'.repeat(400), 'h0'),
-    msg('assistant', 'Built it ' + 'b'.repeat(400), 'h1'),
-    msg('user', '', 'h2', { toolResults: [{ tool_use_id: 't1', text: 'ok', isError: false }] as never }),
-    msg('assistant', 'Committed ' + 'c'.repeat(200), 'h3'),
-    msg('user', 'Task 2: debug the crash', 'h4'),
-    msg('assistant', 'Checking stack trace', 'h5'),
-  ]
-  // Index 2 is a tool_result row; snaps forward to index 4 (Task 2 user turn).
-  expect(safeSplitIndex(messages, { splitMessageIndex: 2 })).toBe(4)
-  // Keeping last 1 user turn lands on index 4.
-  expect(safeSplitIndex(messages, { keepLastUserTurns: 1 })).toBe(4)
-  // Missing handle on a kept message refuses partial split (falls back to full compaction).
-  const missingHandle = messages.map((m, i) => (i === 5 ? { ...m, handle: undefined } : m))
-  expect(safeSplitIndex(missingHandle, { keepLastUserTurns: 1 })).toBe(null)
-})
-
-test('shouldRunTurnJudge, applyJudgeToState, shouldSynthesizeForkFocus, and shouldIdlePreCompact obey cost and safety gates', () => {
+test('shouldRunTurnJudge, applyJudgeToState, and shouldSynthesizeForkFocus obey cost and safety gates', () => {
   const thresholds = effectiveThresholds(limits, { autoCompactThreshold: 400_000 })
   const now = 5_000_000
   expect(shouldRunTurnJudge(null, emptyDynamicState, 110_000, thresholds, warmCache, now)).toBe(false)
@@ -378,28 +311,20 @@ test('shouldRunTurnJudge, applyJudgeToState, shouldSynthesizeForkFocus, and shou
   // Cooldown suppresses repeated judging on small growth.
   expect(shouldRunTurnJudge(null, { ...emptyDynamicState, lastJudgeAt: now - 30_000, lastJudgeTokens: 130_000 }, 135_000, thresholds, warmCache, now)).toBe(false)
 
-  const afterJudge = applyJudgeToState(emptyDynamicState, { state: 'task_done', keepFromLastUserTurns: 0, focus: 'Finished audit', userSteps: '' }, 10, 130_000, 35_000, now)
-  expect(afterJudge.lastSplit).toMatchObject({ messageIndex: 10, kind: 'judge', summary: 'Finished audit' })
+  // An unresolved failure blocks compaction whatever the judge says, so its call is skipped at any size.
+  expect(shouldRunTurnJudge(null, { ...emptyDynamicState, recentFailure: true }, 310_000, thresholds, warmCache, now)).toBe(false)
+
+  const judged = (state: 'task_done' | 'mid_debugging' | 'waiting_external' | 'active_work') => ({ state, focus: 'f', userSteps: '' })
+  const debugging: DynamicState = { ...emptyDynamicState, phase: 'debugging' }
+  expect(applyJudgeToState(emptyDynamicState, judged('mid_debugging'), 130_000, now)).toMatchObject({ phase: 'debugging', lastJudgeAt: now, lastJudgeTokens: 130_000 })
+  expect(applyJudgeToState(debugging, judged('task_done'), 130_000, now).phase).toBe('working')
+  expect(applyJudgeToState(debugging, judged('waiting_external'), 130_000, now).phase).toBe('working')
+  expect(applyJudgeToState(debugging, judged('active_work'), 130_000, now).phase).toBe('debugging')
 
   expect(shouldSynthesizeForkFocus(true, { state: 'boundary', focus: 'short', resume: false }, warmCache, true, true)).toBe(true)
   expect(shouldSynthesizeForkFocus(true, { state: 'boundary', focus: 'x'.repeat(240), resume: false }, coldCache, true, false)).toBe(true)
   expect(shouldSynthesizeForkFocus(true, { state: 'boundary', focus: 'x'.repeat(240), resume: false }, warmCache, true, true)).toBe(false)
   expect(shouldSynthesizeForkFocus(true, { state: 'boundary', focus: 'short', resume: false }, warmCache, false, false)).toBe(false)
-
-  // Idle pre-compaction: never runs for delegated agents, below coldBoundaryTokens, or on unmarked mid-task below partialTriggerTokens.
-  expect(shouldIdlePreCompact({ currentMark: null, state: emptyDynamicState, tokens: 250_000, thresholds, isFromAgent: true, partialCompact: true }).compact).toBe(false)
-  expect(shouldIdlePreCompact({ currentMark: null, state: emptyDynamicState, tokens: 170_000, thresholds, isFromAgent: false, partialCompact: true }).compact).toBe(false)
-  expect(shouldIdlePreCompact({ currentMark: null, state: emptyDynamicState, tokens: 210_000, thresholds, isFromAgent: false, partialCompact: true }).compact).toBe(false)
-  expect(shouldIdlePreCompact({ currentMark: null, state: { ...emptyDynamicState, phase: 'boundary' }, tokens: 185_000, thresholds, isFromAgent: false, partialCompact: true })).toMatchObject({
-    compact: true,
-    partial: false,
-    reason: 'idle-cache-expiry-boundary',
-  })
-  expect(shouldIdlePreCompact({ currentMark: null, state: emptyDynamicState, tokens: 250_000, thresholds, isFromAgent: false, partialCompact: true })).toMatchObject({
-    compact: true,
-    partial: true,
-    keepLastUserTurns: 1,
-  })
 })
 
 test('restoredDynamicState sanitizes corrupt restored values and drops turn-ephemeral fields', () => {
@@ -416,11 +341,12 @@ test('restoredDynamicState sanitizes corrupt restored values and drops turn-ephe
   })
   expect(restored.phase).toBe('debugging')
   expect(restored.recentFailure).toBe(true)
-  expect(restored.lastSplit?.messageIndex).toBe(6)
   expect(restored.stretchKeywords).toEqual(['alpha', 'beta'])
   expect(restored.pendingTopicShift).toBe(null)
   expect(restored.commitInTurn).toBe(false)
-  expect(restored.turnsSinceCompact).toBe(3)
+  // The fields of the removed partial compaction, which a session from before then stored, are dropped.
+  expect(Object.keys(restored).sort()).toEqual(Object.keys(emptyDynamicState).sort())
+  for (const phase of ['idle', 'waiting', 'boundary']) expect(restoredDynamicState({ phase }).phase).toBe('working')
 })
 
 // --- Hook integration tests (with dynamicMode: true) ---
@@ -439,12 +365,10 @@ function dynamicWorld(
     forkReply?: string
     env?: Record<string, string | undefined>
     failEnvGet?: boolean
-    summaryTokensAfter?: number
   },
 ) {
   const seen = {
     compactedMessages: [] as SessionMessage[][],
-    compactedResults: [] as Array<{ messages?: SessionMessage[]; skip?: string; tokensAfter?: number }>,
     summarizedInputs: [] as SessionMessage[][],
     compactArgs: [] as string[],
     submittedPrompts: [] as string[],
@@ -503,9 +427,7 @@ function dynamicWorld(
       const res = (await $.session.compact({ trigger: 'manual', instructions: e.args, messages: opts.messages } as never)) as {
         messages?: SessionMessage[]
         skip?: string
-        tokensAfter?: number
       }
-      seen.compactedResults.push(res)
       if (res && res.skip === undefined && Array.isArray(res.messages)) {
         seen.compactedMessages.push([...res.messages])
       }
@@ -517,7 +439,6 @@ function dynamicWorld(
     seen.summarizedInputs.push([...e.messages])
     return {
       messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }],
-      ...(opts.summaryTokensAfter !== undefined ? { tokensAfter: opts.summaryTokensAfter } : {}),
     } as never
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
@@ -561,11 +482,11 @@ test('dynamic mode: active shell failure protects against full wipe without manu
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
   await $.tool.call({ tool: 'Bash', command: 'bun test fail-test', tool_use_id: 'f1' } as never)
   await finishTurn($)
-  // Protected from soft-limit full wipe because recentFailure is true and there is no earlier split!
+  // Protected from soft-limit full wipe because recentFailure is true!
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
-test('dynamic mode: surgical partial compaction keeps Task 2 verbatim via handle and routes topic-shift, judge, and handoff cleanly', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: true } }, async ($, on) => {
+test('dynamic mode: an unrelated topic shift compacts at turn end and routes judge and handoff cleanly', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: true } }, async ($, on) => {
   const messages: SessionMessage[] = [
     msg('user', 'Task 1: build the lexer and parser ' + 'x'.repeat(500), 'h0'),
     msg('assistant', 'Built and tested parser ' + 'y'.repeat(500), 'h1'),
@@ -583,7 +504,7 @@ test('dynamic mode: surgical partial compaction keeps Task 2 verbatim via handle
         return JSON.stringify({ relevance: 'unrelated', isNewTask: true, reason: 'switched from lexer to Discord bot' })
       }
       if (prompt.includes('task_done')) {
-        return JSON.stringify({ state: 'active_work', keepFromLastUserTurns: 1, focus: 'Starting Discord crash investigation.', userSteps: 'Run `systemctl status bot`' })
+        return JSON.stringify({ state: 'active_work', focus: 'Starting Discord crash investigation.', userSteps: 'Run `systemctl status bot`' })
       }
       if (prompt.includes('structured compaction handoff')) {
         return JSON.stringify({ focus: 'Lexer finished and verified. ' + 'k'.repeat(220), userSteps: 'Run `systemctl status bot`' })
@@ -600,19 +521,17 @@ test('dynamic mode: surgical partial compaction keeps Task 2 verbatim via handle
   expect(seen.compactedMessages).toHaveLength(1)
   expect(seen.forkCalls).toBe(0)
   expect(seen.haikuTimeouts.every(t => typeof t === 'number' && t > 0 && t <= 6000)).toBe(true)
-  // Automatic topic shift summarizes only the 4-message prefix (preserving unclipped older userSteps) and keeps [h4, h5] verbatim!
+  // An automatic topic shift summarizes the whole conversation, the new task's turn included.
   expect(seen.summarizedInputs).toHaveLength(1)
-  expect(seen.summarizedInputs[0]).toHaveLength(4)
+  expect(seen.summarizedInputs[0]).toHaveLength(6)
   expect(seen.compactArgs[0]).toContain('systemctl status bot')
   const installed = seen.compactedMessages[0]!
-  expect(installed[0]?.text).toContain('Compacted earlier work (4 messages; kept 2 recent messages verbatim)')
-  expect(installed[0]?.text).toContain('SUMMARY(4)')
-  expect(installed[1]?.text).toContain('because the plugin chose this point itself (topic-shift')
-  expect(installed.slice(2).map(m => m.handle)).toEqual(['h4', 'h5'])
-  expect(installed[2]?.text).toBe('Now switch to debugging the Discord bot crash')
+  expect(installed).toHaveLength(2)
+  expect(installed[0]?.text).toBe('SUMMARY(6)')
+  expect(installed[1]?.text).toContain('because the plugin chose this point itself (topic-shift-unrelated)')
 })
 
-test('dynamic mode: summary_only topic shift below boundaryCutoff records split without promising turn-end compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+test('dynamic mode: summary_only topic shift below boundaryCutoff does not promise turn-end compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   const messages: SessionMessage[] = [
     msg('user', 'Task 1: parser work ' + 'x'.repeat(500), 'h0'),
     msg('assistant', 'Finished parser ' + 'y'.repeat(500), 'h1'),
@@ -625,8 +544,8 @@ test('dynamic mode: summary_only topic shift below boundaryCutoff records split 
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
   const submitted = await $.prompt.submit({ text: 'Now let us switch to checking nginx logs', wait: false, origin: { kind: 'composer' } } as never)
   const note = (submitted.context ?? []).join('\n')
-  expect(note).toContain('recorded as a split point for future partial compaction once context reaches 240k')
-  expect(note).not.toContain('marked for surgical partial compaction at turn end')
+  expect(note).toContain('Below the 200k compaction threshold, so nothing will compact unless this turn reaches it.')
+  expect(note).not.toContain('marked for compaction at turn end')
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(0)
 })
@@ -641,7 +560,6 @@ test('dynamic mode: Haiku turn-end judge detects a non-commit boundary and carri
     messages,
     haikuReply: JSON.stringify({
       state: 'task_done',
-      keepFromLastUserTurns: 0,
       focus: 'Completed nginx audit; user has the 3 findings.',
       userSteps: 'Run `sudo nginx -t && sudo systemctl reload nginx` after applying headers.',
     }),
@@ -653,58 +571,57 @@ test('dynamic mode: Haiku turn-end judge detects a non-commit boundary and carri
   expect(seen.compactArgs[0]).toContain('sudo nginx -t && sudo systemctl reload nginx')
 })
 
-test('dynamic mode: idle cache-expiry pre-compacts before expiry, omits stale tokensAfter, and cancels on turn.start', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+test('dynamic mode: an idle session is left alone until its next turn, also when a finished one nears cache expiry', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2 follow-up', 'h2'),
-    msg('assistant', 'Working on Task 2', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-    summaryTokensAfter: 9_000,
-  })
+  const messages = [msg('user', 'Task 1', 'h0'), msg('assistant', 'Done', 'h1')]
+  const seen = dynamicWorld(on, $, { tokens: 190_000, messages, promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 } })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -m "Task 1"', tool_use_id: 'c1' } as never)
+  await finishTurn($)
   await $.session.measure({ changed: ['promptCache'] } as never)
-  // Advance 30m: timer has not fired yet (fires at 58m = 3,480,000ms).
-  await clock.advance(1_800_000)
+  await clock.advance(3_600_000)
   expect(seen.compactedMessages).toHaveLength(0)
-  // Advance past 58m: idle pre-compaction fires and keeps Task 2 verbatim via handle!
-  await clock.advance(1_700_000)
-  expect(seen.compactedMessages).toHaveLength(1)
-  expect(seen.summarizedInputs[0]).toHaveLength(2)
-  expect(seen.compactedMessages[0]?.slice(-2).map(m => m.handle)).toEqual(['h2', 'h3'])
-  expect(seen.compactedResults[0]?.tokensAfter).toBeUndefined()
-  expect(seen.toasts.some(t => t.includes('did not run'))).toBe(false)
 })
 
-test('dynamic mode: idle pre-compaction stays off on a 5-minute prompt cache', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  // With a 5-minute TTL a fixed 2-minute lead would compact after 3 minutes idle, while the user may still be reading.
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2 follow-up', 'h2'),
-    msg('assistant', 'Working on Task 2', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '5m', expiresAt: 1_000_000 + 300_000 },
-    summaryTokensAfter: 9_000,
+test('dynamic mode: a stored partialCompact option and state from before its removal still load', { options: { dynamicMode: true, sidecarJudge: false, partialCompact: true } }, async ($, on) => {
+  const messages = [msg('user', 'Task 1', 'h0'), msg('assistant', 'Done', 'h1')]
+  const seen = dynamicWorld(on, $, { tokens: 210_000, messages })
+  const oldState = {
+    phase: 'boundary',
+    recentFailure: false,
+    lastSplit: { messageIndex: 6, tokensAtSplit: 90_000, kind: 'commit', summary: 'Fix', at: 123, anchorText: 'assistant:Done' },
+    stretchKeywords: ['alpha'],
+    pendingTopicShift: null,
+    lastActivityAt: 5,
+    lastJudgeAt: 0,
+    lastJudgeTokens: 0,
+    turnsSinceCompact: 3,
+    commitInTurn: false,
+  }
+  // As a reload of the plugin inside a live session leaves it: the old shape, unchecked.
+  let oldReads = 0
+  let isRewritten = false
+  on('state.set', { plugin: 'compact-timing' }, (_, e, next) => {
+    if (e.key === 'dynamicState') isRewritten = true
+    return next(e)
+  })
+  on('state.get', { plugin: 'compact-timing' }, (_, e, next) => {
+    if (e.key !== 'dynamicState' || isRewritten) return next(e)
+    oldReads++
+    return { value: oldState } as never
   })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  await clock.advance(290_000)
-  expect(seen.compactedMessages).toHaveLength(0)
+  await $.turn.start({ turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'git commit -m "Task 1"', tool_use_id: 'c1' } as never)
+  await finishTurn($)
+  expect(oldReads).toBeGreaterThan(0)
+  expect(seen.compactedMessages).toHaveLength(1)
+  expect(seen.toasts.some(text => text.includes('failed'))).toBe(false)
 })
 
 // --- Regression tests for cross-family review findings ---
 
-test('regression: recentFailure beats manual boundary mark, and protected partial with missing handles skips instead of full-wiping', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+test('regression: recentFailure beats manual boundary mark, also with an earlier commit behind it', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   const thresholds = effectiveThresholds(limits, { autoCompactThreshold: 400_000 })
   // Pure policy: recentFailure wins over an explicit boundary mark.
   expect(
@@ -716,16 +633,15 @@ test('regression: recentFailure beats manual boundary mark, and protected partia
       thresholds,
       cache: warmCache,
       judge: null,
-      partialCompact: true,
     }),
   ).toMatchObject({ action: 'none', reason: 'debugging-protected' })
 
-  // Protected debugging partial with a missing handle skips rather than falling through to full compaction!
+  // Finished work before the failure does not make a compaction safe: nothing runs.
   const messages: SessionMessage[] = [
     msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
     msg('assistant', 'Committed ' + 'b'.repeat(500), 'h1'),
     msg('user', 'Task 2 debugging', 'h2'),
-    msg('assistant', 'Failed test', undefined), // missing handle!
+    msg('assistant', 'Failed test', 'h3'),
   ]
   const seen = dynamicWorld(on, $, { tokens: 250_000, messages })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
@@ -733,27 +649,7 @@ test('regression: recentFailure beats manual boundary mark, and protected partia
   await $.tool.call({ tool: 'Bash', command: 'bun test fail-test', tool_use_id: 'f1' } as never)
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(0)
-  expect(seen.compactedResults[0]?.skip).toContain('protected')
-})
-
-test('regression: safeSplitIndex rejects cuts crossed by tool_use_id and rejects missing anchorText after rewrite', () => {
-  const crossed: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Running tool ' + 'b'.repeat(500), 'h1', {
-      toolUses: [{ tool_use_id: 'tu-1', tool: 'Bash', input: { command: 'echo hi' } }],
-    }),
-    msg('user', 'Interleaved user note before tool result', 'h2'),
-    msg('user', '', 'h3', { toolResults: [{ tool_use_id: 'tu-1', text: 'hi', isError: false }] }),
-    msg('assistant', 'Tool finished', 'h4'),
-    msg('user', 'Task 2 clean turn', 'h5'),
-    msg('assistant', 'Working on Task 2', 'h6'),
-  ]
-  // Index 2 would orphan tool_result `tu-1` in h3; safeSplitIndex advances to index 5!
-  expect(safeSplitIndex(crossed, { splitMessageIndex: 2 })).toBe(5)
-  // Without any clean turn after the tool_result, safeSplitIndex refuses the split.
-  expect(safeSplitIndex(crossed.slice(0, 5), { splitMessageIndex: 2 })).toBe(null)
-  // Anchor verification: when the anchored message was rewritten away, returns null.
-  expect(safeSplitIndex(crossed, { splitMessageIndex: 5, anchorText: 'user:something completely gone' })).toBe(null)
+  expect(seen.compactArgs).toHaveLength(0)
 })
 
 test('regression: dynamicCompactArgs preserves userSteps, and unverified automatic pointer boundary forces summary', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: false } }, async ($, on) => {
@@ -793,48 +689,14 @@ test('regression: a forced summary is never replaced by the pointer alone with a
   expect(seen.compactedMessages[0]?.[1]?.text).toContain(transcript)
 })
 
-test('regression: delegated T3CODE_THREAD_ID blocks idle pre-compaction even if state read fails', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2', 'h2'),
-    msg('assistant', 'Done 2', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-    env: { T3CODE_THREAD_ID: 'thread:delegated-task:abc123' },
-  })
+test('regression: a delegated T3CODE_THREAD_ID blocks the resume, also with no stored agent origin', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+  const messages = [msg('user', 'Task 1', 'h0'), msg('assistant', 'Done', 'h1')]
+  const seen = dynamicWorld(on, $, { tokens: 210_000, messages, env: { T3CODE_THREAD_ID: 'thread:delegated-task:abc123' } })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  await clock.advance(3_550_000)
-  expect(seen.compactedMessages).toHaveLength(0)
-})
-
-test('regression: concurrent idle timer arms and mid-flight turn.start never leak or fire stale compactions', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2', 'h2'),
-    msg('assistant', 'Done 2', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  // Two concurrent session.measure arms followed by turn.start: both must be invalidated.
-  await Promise.all([
-    $.session.measure({ changed: ['promptCache'] } as never),
-    $.session.measure({ changed: ['promptCache'] } as never),
-  ])
-  await $.turn.start({ turnId: 't-new' } as never)
-  await clock.advance(3_600_000)
-  expect(seen.compactedMessages).toHaveLength(0)
+  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'boundary', focus: 'Next step', resume: true, tool_use_id: 'm1' } as never)
+  await finishTurn($)
+  expect(seen.compactedMessages).toHaveLength(1)
+  expect(seen.submittedPrompts).toHaveLength(0)
 })
 
 test('regression: read-only shell commands never clear recentFailure, and echo git commit under busy never creates a commit boundary', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
@@ -859,129 +721,54 @@ test('regression: read-only shell commands never clear recentFailure, and echo g
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
-test('regression: stale boundary phase resets on turn.start, full_verbatim never splits, and external compaction clears lastSplit', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
+test('regression: a commit below the cutoff does not carry into the next turn, and full_verbatim never compacts', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
   const messages: SessionMessage[] = [
     msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
     msg('assistant', 'Committed ' + 'b'.repeat(500), 'h1'),
     msg('user', 'Task 2: inspect parser', 'h2'),
     msg('assistant', 'Reading parser', 'h3'),
   ]
+  let cacheWarm = true
   const seen = dynamicWorld(on, $, {
     tokens: 185_000, // between coldBoundaryTokens (180k) and warmBoundaryTokens (200k)
     messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
+    promptCache: () => ({ isWarm: cacheWarm, ttl: '1h', expiresAt: Date.now() + 3_600_000 }),
     haikuReply: JSON.stringify({ relevance: 'full_verbatim', isNewTask: true, reason: 'needs full earlier context' }),
   })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  // Turn 1: commit below warmBoundaryTokens sets phase='boundary' and records lastSplit.
+  // Turn 1: commit below warmBoundaryTokens compacts nothing.
   await $.tool.call({ tool: 'Bash', command: 'git commit -m "Task 1"', tool_use_id: 'c1' } as never)
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(0)
 
-  // External manual compaction clears lastSplit so stale indices cannot survive.
-  await $.session.compact({ trigger: 'manual', instructions: '', messages } as never)
-
-  // Turn 2 starts: resets phase='working'; full_verbatim prompt creates NO split.
+  // Turn 2 on a cold cache (cutoff 180k): neither the last turn's commit nor a full_verbatim prompt compacts.
+  cacheWarm = false
   await $.turn.start({ turnId: 't2' } as never)
   const sub = await $.prompt.submit({ text: 'Now let us switch to inspecting the parser output carefully', wait: false, origin: { kind: 'composer' } } as never)
   expect((sub.context ?? []).join('\n')).not.toContain('detected a topic shift')
   await finishTurn($)
-  // Advance past cache expiry: at 185k (< partialTriggerTokens 240k), with phase='working' and lastSplit=null,
-  // idle pre-compaction must NOT full-wipe active work!
-  await clock.advance(3_550_000)
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
-test('regression (re-review #1): turn.start during suspended pendingPartial write and prompt.submit both abort idle compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2', 'h2'),
-    msg('assistant', 'Working', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-  })
-  let paused = false
-  const gate: { release?: () => void; notifyHit?: () => void } = {}
-  const hitWriteReady = new Promise<void>(resolve => {
-    gate.notifyHit = resolve
-  })
-  let hitWrite = false
-  on('state.set', { plugin: 'compact-timing' }, async (_, e, next) => {
-    if (!paused && e.key === 'pendingPartial' && e.value !== null) {
-      paused = true
-      hitWrite = true
-      gate.notifyHit?.()
-      await new Promise<void>(resolve => {
-        gate.release = resolve
-      })
-    }
-    return next(e)
-  })
+test('regression (re-review #2): judge mid_debugging and waiting_external block compaction, and a manual /compact keeps the failure protection', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
+  const messages = [msg('user', 'Debug single-turn crash', 'h0'), msg('assistant', 'Tracing segfault in allocator', 'h1')]
+  const verdict = (state: string) => JSON.stringify({ state, focus: 'Tracing segfault', userSteps: '' })
+  const seen = dynamicWorld(on, $, { tokens: 310_000, messages, haikuReplies: [verdict('waiting_external'), verdict('mid_debugging')] })
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  const advancePromise = clock.advance(3_500_000)
-  // Wait for the idle callback to pause on pendingPartial write, then start a new turn and release the write.
-  await hitWriteReady
-  expect(hitWrite).toBe(true)
-  await $.turn.start({ turnId: 't-interrupt' } as never)
-  gate.release?.()
-  await advancePromise
-  expect(seen.compactedMessages).toHaveLength(0)
-
-  // Separately, prompt.submit cancels an armed idle timer immediately before turn.start even runs.
-  await $.turn.complete({ reason: 'answer', answer: 'ok', durationMs: 1, isAborted: false, turnId: 't-interrupt' })
-  await $.prompt.submit({ text: 'Continue with step 2', wait: false, origin: { kind: 'composer' } } as never)
-  await clock.advance(3_550_000)
-  expect(seen.compactedMessages).toHaveLength(0)
-})
-
-test('regression (re-review #2 & polish): judge mid_debugging/waiting_external protect idle compaction, external manual compact preserves debugging, and cold cache skips idle', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Debug single-turn crash', 'h0'),
-    msg('assistant', 'Tracing segfault in allocator', 'h1'),
-  ]
-  let cacheWarm = true
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: () => ({ isWarm: cacheWarm, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 }),
-    haikuReply: JSON.stringify({ state: 'mid_debugging', keepFromLastUserTurns: 1, focus: 'Tracing segfault', userSteps: '' }),
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  // Past softTokens (300k), both verdicts hold the compaction back.
   await finishTurn($)
+  expect(seen.haikuCalls).toBe(1)
   expect(seen.compactedMessages).toHaveLength(0)
-  // Advance to idle pre-compact window: judge's persisted debugging phase MUST protect this single-turn session!
-  await clock.advance(3_500_000)
-  expect(seen.compactedMessages).toHaveLength(0)
-
-  // External manual `/compact` clears split but preserves unresolved deterministic failure protection.
   await $.tool.call({ tool: 'Bash', command: 'bun test fail-test', tool_use_id: 'f1' } as never)
   await $.session.compact({ trigger: 'manual', instructions: '', messages } as never)
-  // Even if tokens hit 260k, unresolved failure protection still holds after external manual compaction!
-  const thresholds = effectiveThresholds(limits, { autoCompactThreshold: 400_000 })
-  expect(
-    shouldIdlePreCompact({
-      currentMark: null,
-      state: { ...emptyDynamicState, phase: 'waiting' },
-      tokens: 140_000,
-      thresholds,
-      isFromAgent: false,
-      partialCompact: true,
-    }).compact,
-  ).toBe(false)
-
-  // Cold cache on fresh read skips idle pre-compaction even when unprotected.
-  cacheWarm = false
-  await $.tool.call({ tool: 'Bash', command: 'bun test', tool_use_id: 'pass1' } as never)
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  await clock.advance(3_500_000)
+  // The failure outlives a typed `/compact`, and needs no judge call.
+  await finishTurn($)
+  expect(seen.haikuCalls).toBe(1)
+  expect(seen.compactedMessages).toHaveLength(0)
+  // Fixed: the judge runs again, and its own mid_debugging verdict protects too.
+  await $.tool.call({ tool: 'Bash', command: 'bun test', tool_use_id: 'p1' } as never)
+  await finishTurn($)
+  expect(seen.haikuCalls).toBe(2)
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
@@ -999,69 +786,9 @@ test('regression (re-review #3): earlier confirmed commit or topic shift never c
   expect(seen.compactedMessages).toHaveLength(0)
 })
 
-test('regression (re-review #4): protected safeSplitIndex never advances past finished prefix, and unreadable pendingPartial skips', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  // Pure splitter: crossed tool_use_id across split=2 with skipOnMissingSplit=true MUST return null (never advance to index 5 and wipe active debugging!)
-  const crossed: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Running tool ' + 'b'.repeat(500), 'h1', {
-      toolUses: [{ tool_use_id: 'tu-1', tool: 'Bash', input: { command: 'echo hi' } }],
-    }),
-    msg('user', 'Active debugging trace', 'h2'),
-    msg('user', '', 'h3', { toolResults: [{ tool_use_id: 'tu-1', text: 'hi', isError: false }] }),
-    msg('assistant', 'Exact failure details', 'h4'),
-    msg('user', 'Follow up', 'h5'),
-    msg('assistant', 'More trace', 'h6'),
-  ]
-  expect(safeSplitIndex(crossed, { splitMessageIndex: 2, skipOnMissingSplit: true, anchorText: 'assistant:Running tool ' + 'b'.repeat(57) })).toBe(null)
-  // Protected split without an anchor MUST be rejected even on a clean transcript.
-  const clean: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done 1 ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2', 'h2'),
-    msg('assistant', 'Active debug', 'h3'),
-  ]
-  expect(safeSplitIndex(clean, { splitMessageIndex: 2, skipOnMissingSplit: true })).toBe(null)
-  expect(safeSplitIndex(clean, { splitMessageIndex: 2, skipOnMissingSplit: true, anchorText: 'assistant:Done 1 ' + 'b'.repeat(73) })).toBe(2)
-
-  // Unreadable `pendingPartial` on an owned compaction must skip instead of falling through to full summary!
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2 debug', 'h2'),
-    msg('assistant', 'Failure trace', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, { tokens: 180_000, messages })
-  on('state.get', { plugin: 'compact-timing' }, (_, e, next) => {
-    if (e.key === 'pendingPartial') return { deny: 'storage error' } as never
-    return next(e)
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  // Simulate an owned manual compaction whose pendingPartial read is denied (no in-flight spec in memory).
-  await $.command.run({ command: 'compact', args: '', origin: { kind: 'plugin', name: 'compact-timing' } } as never)
-  expect(seen.compactedResults[0]?.skip).toContain('could not read pending partial')
-  expect(seen.summarizedInputs).toHaveLength(0)
-})
-
-test('regression (re-review #5): omitted userSteps forces summary in dynamic pointer mode, explicit userSteps allows pointer, and debugging/soft carry judge userSteps', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: false } }, async ($, on) => {
-  // Pure policy: debugging-partial and dynamic-soft carry judge.userSteps, and manual boundary without userSteps is unverified.
+test('regression (re-review #5): omitted userSteps forces summary in dynamic pointer mode, explicit userSteps allows pointer, and the soft limit carries judge userSteps', { options: { dynamicMode: true, pointerMode: true, sidecarJudge: false } }, async ($, on) => {
+  // Pure policy: dynamic-soft carries judge.userSteps, and manual boundary without userSteps is unverified.
   const thresholds = effectiveThresholds(limits, { autoCompactThreshold: 400_000 })
-  const richSplit = { messageIndex: 4, tokensAtSplit: 100_000, kind: 'commit' as const, summary: 'Done', at: 1 }
-  expect(
-    dynamicTurnDecision({
-      currentMark: null,
-      state: { ...emptyDynamicState, recentFailure: true, lastSplit: richSplit },
-      tokens: 250_000,
-      isAborted: false,
-      thresholds,
-      cache: warmCache,
-      judge: { state: 'mid_debugging', keepFromLastUserTurns: 1, focus: 'Err', userSteps: 'Run `db-migrate`' },
-      partialCompact: true,
-    }),
-  ).toMatchObject({
-    action: 'compact_partial',
-    hasVerifiedUserSteps: false,
-    effectiveMark: { userSteps: 'Run `db-migrate`' },
-  })
   expect(
     dynamicTurnDecision({
       currentMark: null,
@@ -1070,11 +797,10 @@ test('regression (re-review #5): omitted userSteps forces summary in dynamic poi
       isAborted: false,
       thresholds,
       cache: warmCache,
-      judge: { state: 'active_work', keepFromLastUserTurns: 0, focus: 'Working', userSteps: 'Run `kubectl apply`' },
-      partialCompact: false,
+      judge: { state: 'active_work', focus: 'Working', userSteps: 'Run `kubectl apply`' },
     }),
   ).toMatchObject({
-    action: 'compact_full',
+    action: 'compact',
     hasVerifiedUserSteps: false,
     effectiveMark: { userSteps: 'Run `kubectl apply`' },
   })
@@ -1106,13 +832,12 @@ test('regression (re-review #5): omitted userSteps forces summary in dynamic poi
   expect(seen.compactedMessages[1]?.[0]?.text).toContain('Run `npm run seed`')
 })
 
-test('regression (re-review #6 & #7): git -C status / PowerShell inspection stay read-only, and rejected env.get fails closed on resume & idle', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+test('regression (re-review #6 & #7): git -C status / PowerShell inspection stay read-only, and rejected env.get fails closed on resume', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   expect(isReadOnlyShellCommand('git -C /tmp status')).toBe(true)
   expect(isReadOnlyShellCommand('git --no-pager -C /repo log -n 5 | head -n 3')).toBe(true)
   expect(isReadOnlyShellCommand('Get-ChildItem | Select-String error')).toBe(true)
   expect(isReadOnlyShellCommand('echo hi > out.txt')).toBe(false)
 
-  const clock = mock.clock(on, { now: 1_000_000 })
   const messages = [
     msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
     msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
@@ -1131,148 +856,14 @@ test('regression (re-review #6 & #7): git -C status / PowerShell inspection stay
   await finishTurn($)
   expect(seen.compactedMessages).toHaveLength(1)
   expect(seen.submittedPrompts).toHaveLength(0)
-
-  // Idle timer when env.get rejects MUST NOT fire!
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  await clock.advance(3_550_000)
-  expect(seen.compactedMessages).toHaveLength(1)
 })
 
-test('regression (final re-review #1): pausing first state read in prompt.submit still blocks idle compaction synchronously', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages: SessionMessage[] = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Done ' + 'b'.repeat(500), 'h1'),
-    msg('user', 'Task 2', 'h2'),
-    msg('assistant', 'Working', 'h3'),
-  ]
-  const seen = dynamicWorld(on, $, {
-    tokens: 250_000,
-    messages,
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-  })
-  const gate: { release?: () => void; hit?: () => void } = {}
-  const pausedAtRead = new Promise<void>(r => {
-    gate.hit = r
-  })
-  let intercepted = false
-  on('state.get', { plugin: 'compact-timing' }, async (_, e, next) => {
-    if (!intercepted && e.key === 'resumes') {
-      intercepted = true
-      gate.hit?.()
-      await new Promise<void>(r => {
-        gate.release = r
-      })
-    }
-    return next(e)
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  const submitPromise = $.prompt.submit({ text: 'Continue investigating', wait: false, origin: { kind: 'composer' } } as never)
-  await pausedAtRead
-  await clock.advance(3_550_000)
-  gate.release?.()
-  await submitPromise
-  expect(seen.compactedMessages).toHaveLength(0)
-})
-
-test('regression (final re-review #2): unreadable ownCompact during protected partial still runs prefix partial via dispatch ownership', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
-  const task1 = [
-    msg('user', 'Task 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Committed ' + 'b'.repeat(500), 'h1'),
-  ]
-  const allMessages = [
-    ...task1,
-    msg('user', 'Task 2 debug', 'h2'),
-    msg('assistant', 'Exact failure trace', 'h3'),
-  ]
-  let currentMessages = task1
-  const seen = dynamicWorld(on, $, { tokens: 250_000, messages: allMessages, messagesFn: () => currentMessages })
-  let blockOwnRead = false
-  on('state.set', { plugin: 'compact-timing' }, (_, e, next) => {
-    if (e.key === 'pendingPartial' && e.value !== null) blockOwnRead = true
-    return next(e)
-  })
-  on('state.get', { plugin: 'compact-timing' }, (_, e, next) => {
-    if (blockOwnRead && e.key === 'ownCompact') return { deny: 'read denied' } as never
-    return next(e)
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  await $.tool.call({ tool: 'Bash', command: 'git commit -m "Task 1"', tool_use_id: 'c1' } as never)
-  currentMessages = allMessages
-  await $.tool.call({ tool: 'Bash', command: 'bun test fail-test', tool_use_id: 'f1' } as never)
-  await finishTurn($)
-  // Even with `ownCompact` read denied, dispatch-scoped ownership ran the 2-message partial (NOT a 4-message full wipe)!
-  expect(seen.summarizedInputs).toHaveLength(1)
-  expect(seen.summarizedInputs[0]).toHaveLength(2)
-  expect(seen.compactedMessages[0]?.slice(-2).map(m => m.handle)).toEqual(['h2', 'h3'])
-})
-
-test('regression (final re-review #3, #4, #6, #7): judge never moves split past failure, delayed commit/topic never erases newer busy, manual compact keeps waiting, shell inspection handles quoted git/cd/2>', { options: { dynamicMode: true, sidecarJudge: true } }, async ($, on) => {
-  // #3: judge milestone_saved while recentFailure is open preserves prior split and debugging phase.
-  const priorSplit = { messageIndex: 2, tokensAtSplit: 90_000, kind: 'commit' as const, summary: 'Task 1', at: 10, anchorText: 'assistant:Done' }
-  const afterJudge = applyJudgeToState(
-    { ...emptyDynamicState, recentFailure: true, phase: 'debugging', lastSplit: priorSplit },
-    { state: 'milestone_saved', keepFromLastUserTurns: 1, focus: 'Milestone', userSteps: '' },
-    8,
-    180_000,
-    35_000,
-    50,
-    'assistant:Failed',
-  )
-  expect(afterJudge.phase).toBe('debugging')
-  expect(afterJudge.lastSplit).toEqual(priorSplit)
-
+test('regression (final re-review #7): shell inspection handles quoted git/cd/2>', () => {
   // #7: quoted git -C, cd && git status, and numbered output redirections
   expect(isReadOnlyShellCommand('git -C "/tmp/my repo" status')).toBe(true)
   expect(isReadOnlyShellCommand('cd /tmp && git status')).toBe(true)
   expect(isReadOnlyShellCommand('git status 2>&1')).toBe(true)
   expect(isReadOnlyShellCommand('git status 2>status.err')).toBe(false)
-
-  // #4: delayed commit (paused on session.messages) followed by `mark busy` MUST NOT supersede the newer `busy` mark!
-  const clock = mock.clock(on, { now: 1_000_000 })
-  const messages = [
-    msg('user', 'Work on step 1 ' + 'a'.repeat(500), 'h0'),
-    msg('assistant', 'Committed ' + 'b'.repeat(500), 'h1'),
-  ]
-  const commitGate: { hit?: () => void; release?: () => void } = {}
-  const commitPaused = new Promise<void>(r => {
-    commitGate.hit = r
-  })
-  let pauseOnce = true
-  const seen = dynamicWorld(on, $, {
-    tokens: 210_000,
-    messages,
-    messagesFn: async () => {
-      if (pauseOnce) {
-        pauseOnce = false
-        commitGate.hit?.()
-        await new Promise<void>(r => {
-          commitGate.release = r
-        })
-      }
-      return messages
-    },
-    promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 3_600_000 },
-    haikuReply: JSON.stringify({ state: 'waiting_external', keepFromLastUserTurns: 0, focus: 'Waiting on CI', userSteps: '' }),
-  })
-  await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
-  const commitPromise = $.tool.call({ tool: 'Bash', command: 'git commit -m "Delayed"', tool_use_id: 'c1' } as never)
-  await commitPaused
-  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'busy', focus: 'newer busy', tool_use_id: 'm1' } as never)
-  commitGate.release?.()
-  await commitPromise
-  await finishTurn($)
-  expect(seen.compactedMessages).toHaveLength(0)
-
-  // #6: waiting_external survives external manual `/compact` so idle timer does not compact again.
-  await $.tool.call({ tool: 'mcp__compact-timing__mark', state: 'boundary', focus: 'clear busy', tool_use_id: 'm2' } as never)
-  await $.session.compact({ trigger: 'auto', instructions: '', messages } as never)
-  await finishTurn($) // judge returns waiting_external -> phase='waiting'
-  await $.session.compact({ trigger: 'manual', instructions: '', messages } as never)
-  await $.session.measure({ changed: ['promptCache'] } as never)
-  await clock.advance(3_550_000)
-  expect(seen.compactedMessages).toHaveLength(0)
 })
 
 test('regression (verification round): hook-boundary ordering, unquoted/quoted --dry-run, SHA-256 hashes, and mutating git/find commands', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {

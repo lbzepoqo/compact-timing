@@ -42,9 +42,6 @@ import {
 } from './logic'
 import type { Holds, Limits, Mark, MarkCall, OwnCompact, PendingCommand, Same, TurnCells } from './logic'
 import {
-  applyPartialCompaction,
-  armIdleCacheTimer,
-  cancelIdleCacheTimer,
   captureDynamicEventOrder,
   clearDynamicCommitHashes,
   compactDynamicAtTurnEnd,
@@ -59,14 +56,13 @@ import {
   onDynamicCompactionSettled,
   onDynamicPromptSubmit,
   onDynamicTurnStart,
-  readDynamicCompactContext,
   readUsageWithBreakdown,
   recordShellOutcome,
   restoredDynamicState,
   stripDynamicReflogHashes,
   thresholdsFromUsage,
 } from './dynamic'
-import type { DynamicCells, DynamicConfig, DynamicState, PendingPartial } from './dynamic'
+import type { DynamicCells, DynamicConfig, DynamicState } from './dynamic'
 
 // compact-timing for Code Mode. Claude Code turns Code Mode off when a mod listens to `tool.call` (or another tool
 // event), and only a `tool.call` hook can answer a tool a plugin registers. So the model sets the mark with a skill,
@@ -96,7 +92,6 @@ type ScriptRun = { startedAt: number; reminded: boolean }
 const idleScript: ScriptRun = { startedAt: 0, reminded: false }
 const script = atom({ plugin: 'compact-timing-code-mode', key: 'script' } as const, idleScript)
 const dynamicState = atom({ plugin: 'compact-timing-code-mode', key: 'dynamicState' } as const, emptyDynamicState)
-const pendingPartial = atom({ plugin: 'compact-timing-code-mode', key: 'pendingPartial' } as const, null as PendingPartial)
 
 // The atoms check that the logic's shapes fit the stored ones; these check the other way, so neither can drift.
 type Stored = PluginState['compact-timing-code-mode']
@@ -108,8 +103,7 @@ export type StoredShapesMatch = Holds<
     Same<Stored['commands'][string], PendingCommand>,
     Same<Stored['script'], ScriptRun>,
     Same<Stored['dynamicState'], DynamicState>,
-    Same<Stored['pendingPartial'], PendingPartial>,
-  ] extends [true, true, true, true, true, true, true]
+  ] extends [true, true, true, true, true, true]
     ? true
     : false
 >
@@ -149,7 +143,6 @@ function turnCells($: StateDollar): TurnCells {
 function dynCells($: StateDollar): DynamicCells {
   return {
     dyn: { read: () => read($, dynamicState), update: change => update($, dynamicState, change, { lasts: 'transcript' }) },
-    partial: { read: () => read($, pendingPartial), update: change => update($, pendingPartial, change) },
   }
 }
 
@@ -162,39 +155,27 @@ export const register: Register = (on, options) => {
   const dynamicConfig: DynamicConfig = {
     dynamicMode: options.dynamicMode === true,
     sidecarJudge: options.dynamicMode === true && options.sidecarJudge !== false,
-    partialCompact: options.dynamicMode === true && options.partialCompact !== false,
   }
-  let inTurn = false
-  let pendingPrompts = 0
   // Causal order when the current top-level REPL script began, plus tracking of recorded `repl_` shell calls
   // that executed AFTER a `mark busy` Skill call inside the same REPL script.
   let scriptStartOrder = 0
   let seenBusySkillInScript = false
   const scriptCallsAfterBusy = new Set<string>()
-  const isBusyForIdle = () => inTurn || pendingPrompts > 0
 
   if (dynamicConfig.dynamicMode) {
     on('turn.start', async ($, e, next) => {
       if (e.agentId === undefined) {
-        inTurn = true
         scriptStartOrder = 0
         seenBusySkillInScript = false
         scriptCallsAfterBusy.clear()
-        await onDynamicTurnStart($, dynCells($))
+        await onDynamicTurnStart(dynCells($))
       }
       return next(e)
     })
-    on('session.measure', { changed: 'promptCache' }, async ($, e, next) => {
-      if (!isBusyForIdle()) await armIdleCacheTimer($, turnCells($), dynCells($), plugin, limits, dynamicConfig, isBusyForIdle)
-      return next(e)
-    })
     on('session.end', async ($, e, next) => {
-      inTurn = false
-      pendingPrompts = 0
       scriptStartOrder = 0
       seenBusySkillInScript = false
       scriptCallsAfterBusy.clear()
-      await cancelIdleCacheTimer($, true)
       await clearDynamicCommitHashes($)
       return next(e)
     })
@@ -320,7 +301,7 @@ export const register: Register = (on, options) => {
             : appendEventAt
         if (block.is_error === true) {
           if (dynamicConfig.dynamicMode && hasErrorText(text)) {
-            await recordShellOutcome($, dynCells($), { isConfirmedCommit: false, isFailureWithText: true, isSuccess: false, command: call.command, eventAt: callEventAt })
+            await recordShellOutcome(dynCells($), { isConfirmedCommit: false, isFailureWithText: true, isSuccess: false, command: call.command, eventAt: callEventAt })
           }
           continue
         }
@@ -340,7 +321,7 @@ export const register: Register = (on, options) => {
         const reminderLogged = reminderStartedAt > 0 ? logged : null
         const isCommitted = isCommitCmd && (reminderLogged ?? isRemindableCommit(call.tool, { command: call.command }, text, current))
         if (dynamicConfig.dynamicMode) {
-          await recordShellOutcome($, dynCells($), { isConfirmedCommit, isFailureWithText: false, isSuccess: true, command: call.command, tokens, eventAt: callEventAt })
+          await recordShellOutcome(dynCells($), { isConfirmedCommit, isFailureWithText: false, isSuccess: true, command: call.command, eventAt: callEventAt })
         }
         if (!isCommitted || !shouldRemind(current, tokens, activeLimits)) continue
         if (isScript && isScriptReminded) continue
@@ -427,7 +408,7 @@ export const register: Register = (on, options) => {
     const isFromAgent = parsed.state === 'boundary' ? await read($, fromAgent).catch(() => false) : false
     const isStored = await turnCells($).mark.update(() => armedMark(parsed, tokens, activeLimits, isFromAgent)).then(() => true, () => false)
     if (!isStored) return { text: 'The mark was not set: the plugin could not store it.' }
-    if (dynamicConfig.dynamicMode && parsed.state === 'busy') await onDynamicBusyMarked($, dynCells($), skillEventAt)
+    if (dynamicConfig.dynamicMode && parsed.state === 'busy') await onDynamicBusyMarked(dynCells($), skillEventAt)
     return { text: markResult(parsed, tokens, activeLimits, isFromAgent) }
   })
 
@@ -439,7 +420,6 @@ export const register: Register = (on, options) => {
     if (pendingCalls.some(call => call.agentId === e.agentId))
       await update($, markCalls, previous => previous.filter(call => call.agentId !== e.agentId)).catch(() => undefined)
     if (e.agentId !== undefined) return result
-    inTurn = false
     scriptStartOrder = 0
     seenBusySkillInScript = false
     scriptCallsAfterBusy.clear()
@@ -448,7 +428,6 @@ export const register: Register = (on, options) => {
     if (run === null || run.startedAt !== 0 || run.reminded) await update($, script, () => idleScript).catch(() => undefined)
     if (dynamicConfig.dynamicMode) {
       await compactDynamicAtTurnEnd($, turnCells($), dynCells($), plugin, limits, e.isAborted === true, dynamicConfig)
-      await armIdleCacheTimer($, turnCells($), dynCells($), plugin, limits, dynamicConfig, isBusyForIdle)
     } else {
       await compactAtTurnEnd($, turnCells($), plugin, limits, e.isAborted === true)
     }
@@ -456,33 +435,26 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    const blockIdle = dynamicConfig.dynamicMode && isUserPrompt(e)
-    // Capture causal order and block idle dispatch synchronously BEFORE any awaited lookup in `promptWithNote`.
-    const promptEventAt = blockIdle ? captureDynamicEventOrder() : undefined
-    if (blockIdle) pendingPrompts++
-    try {
-      if (blockIdle) await cancelIdleCacheTimer($)
-      return await promptWithNote(
-        $,
-        e,
-        next,
-        turnCells($),
-        limits,
-        isContextNoteOn,
-        markSkillName,
-        dynamicConfig.dynamicMode
-          ? async () => {
-              if (!isUserPrompt(e)) return null
-              const { request } = splitPrompt(e.text, e.origin.kind === 'sdk')
-              if (request === null) return null
-              const fromAgentNow = await isAgentOrigin($, turnCells($))
-              return onDynamicPromptSubmit($, request, dynCells($), limits, dynamicConfig, fromAgentNow, promptEventAt)
-            }
-          : undefined,
-      )
-    } finally {
-      if (blockIdle) pendingPrompts = Math.max(0, pendingPrompts - 1)
-    }
+    // Capture causal order synchronously BEFORE any awaited lookup in `promptWithNote`.
+    const promptEventAt = dynamicConfig.dynamicMode && isUserPrompt(e) ? captureDynamicEventOrder() : undefined
+    return promptWithNote(
+      $,
+      e,
+      next,
+      turnCells($),
+      limits,
+      isContextNoteOn,
+      markSkillName,
+      dynamicConfig.dynamicMode
+        ? async () => {
+            if (!isUserPrompt(e)) return null
+            const { request } = splitPrompt(e.text, e.origin.kind === 'sdk')
+            if (request === null) return null
+            const fromAgentNow = await isAgentOrigin($, turnCells($))
+            return onDynamicPromptSubmit($, request, dynCells($), limits, dynamicConfig, fromAgentNow, promptEventAt)
+          }
+        : undefined,
+    )
   })
 
   on('command.run', async ($, e, next) => {
@@ -505,38 +477,13 @@ export const register: Register = (on, options) => {
 
   on('session.compact', async ($, e, next) => {
     const cells = turnCells($)
-    let isOwnDynamic = false
-    if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger === 'manual') {
-      const ctx = await readDynamicCompactContext($, cells, dynCells($))
-      isOwnDynamic = ctx.isOwn
-      if (ctx.mustSkipReason !== null) {
-        const skipped = { skip: ctx.mustSkipReason }
-        await settleCompaction(e, skipped, cells)
-        return skipped
-      }
-      if (ctx.isOwn && ctx.spec) {
-        const partialResult = await applyPartialCompaction(e, next, cells, ctx.spec, {
-          markTool: 'Skill',
-          isPointerMode: false,
-          isAdaptive: false,
-          pointerParts: null,
-          committedCallIds: [],
-        })
-        if (partialResult !== null) {
-          if (partialResult.skip === undefined) {
-            const now = await $.clock.now().catch(() => Date.now())
-            await onDynamicCompactionSettled(dynCells($), { isPartial: true, preserveProtection: true, now })
-          }
-          return partialResult
-        }
-      }
-    }
+    // Read before `settleCompaction` stores the outcome.
+    const isOwnDynamic = dynamicConfig.dynamicMode && (await cells.ownCompact.read().catch(() => null)) === 'pending'
     const result = await next(await markInstructions(e, cells.mark, 'Skill'))
     await settleCompaction(e, result, cells)
     if (dynamicConfig.dynamicMode && e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
       const now = await $.clock.now().catch(() => Date.now())
       await onDynamicCompactionSettled(dynCells($), {
-        isPartial: false,
         preserveProtection: e.trigger === 'manual' && !isOwnDynamic,
         now,
       })

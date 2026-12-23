@@ -1,36 +1,26 @@
 import type {
   EngineInterface,
-  Hook,
-  SessionCompactInput,
-  SessionCompactResult,
   SessionContextBreakdown,
   SessionMessage,
   SessionPromptCache,
   SessionUsage,
-  Timer,
 } from 'claude-code'
-import type { Cell, Limits, Mark, OwnCompact, PointerOutcome, PointerParts, PointerStep, TurnCells } from './logic'
+import type { Cell, Limits, Mark, OwnCompact, PointerStep, TurnCells } from './logic'
 import {
   commitSubjects,
-  handoffText,
   isCommitLogged,
   lastReply,
-  markInstructions,
   maxKeptChars,
   maxResumes,
   ownCompactFailure,
   pluginCompactArgs,
-  pointerText,
   report,
   resumePrompt,
-  settleCompaction,
-  summaryReason,
   thousands,
-  workPart,
 } from './logic'
 
 /**
- * Dynamic, cache-aware, partial-compaction policy shared by `compact-timing` and
+ * Dynamic, cache-aware compaction policy shared by `compact-timing` and
  * `compact-timing-code-mode`. Pure functions here are tested both by unit tests
  * and by the offline transcript replay harness (`scripts/eval-replay.ts`).
  */
@@ -38,24 +28,9 @@ import {
 export type DynamicConfig = {
   dynamicMode: boolean
   sidecarJudge: boolean
-  partialCompact: boolean
 }
 
-export type WorkPhase = 'idle' | 'working' | 'debugging' | 'waiting' | 'boundary'
-
-export type SplitKind = 'commit' | 'topic_shift' | 'judge' | 'mark'
-
-export type SplitPoint = {
-  /** Message count at the split (messages before this index are finished work). */
-  messageIndex: number
-  /** Context token count when the split was recorded. */
-  tokensAtSplit: number
-  kind: SplitKind
-  summary: string
-  at: number
-  /** Normalized prefix of the message right before the split so rewrites invalidate stale offsets. */
-  anchorText?: string
-}
+export type WorkPhase = 'working' | 'debugging'
 
 export type TopicRelevance = 'unrelated' | 'summary_only' | 'recent_verbatim' | 'full_verbatim'
 
@@ -70,8 +45,6 @@ export type ForkJudgeState = 'task_done' | 'milestone_saved' | 'mid_debugging' |
 
 export type ForkJudgeVerdict = {
   state: ForkJudgeState
-  /** Number of recent user turns to keep verbatim via partial compaction (0 = full compact). */
-  keepFromLastUserTurns: number
   focus: string
   userSteps: string
 }
@@ -83,28 +56,26 @@ export type ForkJudgeVerdict = {
 export type DynamicState = {
   phase: WorkPhase
   recentFailure: boolean
-  lastSplit: SplitPoint | null
   stretchKeywords: string[]
   pendingTopicShift: TopicShiftVerdict | null
   lastActivityAt: number
   lastJudgeAt: number
   lastJudgeTokens: number
-  turnsSinceCompact: number
   commitInTurn: boolean
+  /** Causal order of the last confirmed commit, to compare with `busySetAt`. */
+  commitAt?: number
   /** Timestamp when an explicit `busy` mark was last set, so earlier commits/topic shifts cannot supersede a newer `busy`. */
   busySetAt?: number
 }
 
 export const emptyDynamicState: DynamicState = {
-  phase: 'idle',
+  phase: 'working',
   recentFailure: false,
-  lastSplit: null,
   stretchKeywords: [],
   pendingTopicShift: null,
   lastActivityAt: 0,
   lastJudgeAt: 0,
   lastJudgeTokens: 0,
-  turnsSinceCompact: 0,
   commitInTurn: false,
 }
 
@@ -116,16 +87,10 @@ export type EffectiveThresholds = {
   coldBoundaryTokens: number
   /** Boundary threshold when prompt cache is warm. */
   warmBoundaryTokens: number
-  /** Context size where partial compaction trims dead pre-split tokens even mid-work. */
-  partialTriggerTokens: number
-  /** Dynamic soft limit when no boundary or split exists. */
+  /** Dynamic soft limit when no boundary exists. */
   softTokens: number
   /** Long-turn size nudge threshold (earlier than autoCompactThreshold so turns don't collide with it). */
   nudgeTokens: number
-  /** Minimum dead tokens before a split point to justify partial compaction. */
-  minDeadTokens: number
-  /** Whether tool results dominate the context (>55% of message tokens). */
-  isToolBloat: boolean
 }
 
 export type CacheStatus = {
@@ -142,7 +107,6 @@ export const expiringSoonMs = 180_000
 // Floor cap on 400k+ windows; scaled proportionally on smaller windows and bounded by limits.boundaryTokens.
 const absoluteFloorTokens = 120_000
 const maxKeywords = 30
-const maxSummaryChars = 300
 
 /** Reads prompt-cache warmth and time remaining from `usage.promptCache` (or falls back cleanly). */
 export const readCacheStatus = (promptCache: SessionPromptCache | undefined, now: number): CacheStatus => {
@@ -183,8 +147,7 @@ export const effectiveThresholds = (
         : Math.max(limits.softTokens + 100_000, 400_000)
 
   const ceiling = Math.max(120_000, inferredCeiling)
-  const isToolBloat = hasToolResultBloat(windowOrCeiling?.breakdown)
-  const bloatFactor = isToolBloat ? 0.9 : 1.0
+  const bloatFactor = hasToolResultBloat(windowOrCeiling?.breakdown) ? 0.9 : 1.0
   const baseTokens = windowOrCeiling?.baseTokens ?? 35_000
 
   // Keep dynamic thresholds safely above the ~100k early-compaction churn zone on 400k+ windows
@@ -196,24 +159,16 @@ export const effectiveThresholds = (
   )
   const coldBoundaryTokens = Math.max(floorTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.45 * bloatFactor)))
   const warmBoundaryTokens = Math.max(coldBoundaryTokens, Math.min(limits.boundaryTokens, Math.round(ceiling * 0.5 * bloatFactor)))
-  const partialTriggerTokens = Math.max(warmBoundaryTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.6 * bloatFactor)))
-  const softTokens = Math.max(partialTriggerTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.75)))
-  const nudgeTokens = Math.max(partialTriggerTokens, Math.min(softTokens, Math.round(ceiling * 0.7 * bloatFactor)))
-  // Cap minDeadTokens below the largest split that can survive below warmBoundaryTokens (~warmBoundaryTokens - baseTokens)
-  // so 1M ceilings with lower user limits (e.g. 200k boundary) still allow partial trims.
-  const maxReachableDead = Math.max(10_000, Math.round(Math.max(0, warmBoundaryTokens - baseTokens) * 0.6))
-  const minDeadTokens = Math.min(Math.max(45_000, Math.round(ceiling * 0.18)), maxReachableDead)
+  const softTokens = Math.max(warmBoundaryTokens, Math.min(limits.softTokens, Math.round(ceiling * 0.75)))
+  const nudgeTokens = Math.max(warmBoundaryTokens, Math.min(softTokens, Math.round(ceiling * 0.7 * bloatFactor)))
 
   return {
     ceiling,
     floorTokens,
     coldBoundaryTokens,
     warmBoundaryTokens,
-    partialTriggerTokens,
     softTokens,
     nudgeTokens,
-    minDeadTokens,
-    isToolBloat,
   }
 }
 
@@ -323,12 +278,10 @@ export const forkJudgeSchema: Record<string, unknown> = {
   type: 'object',
   properties: {
     state: { type: 'string', enum: ['task_done', 'milestone_saved', 'mid_debugging', 'active_work', 'waiting_external'] },
-    // Anthropic structured outputs rejects `minimum`/`maximum` on integers (HTTP 400); `parseForkJudgeVerdict` clamps 0..5.
-    keepFromLastUserTurns: { type: 'integer' },
     focus: { type: 'string' },
     userSteps: { type: 'string' },
   },
-  required: ['state', 'keepFromLastUserTurns', 'focus', 'userSteps'],
+  required: ['state', 'focus', 'userSteps'],
   additionalProperties: false,
 }
 
@@ -352,14 +305,13 @@ export const topicShiftPrompt = (stretchKeywords: readonly string[], lastReplySn
 export const forkJudgePrompt = (): string =>
   [
     'You have no tools. Answer immediately without extended thinking, strictly as one JSON object and nothing else:',
-    '{"state":"task_done"|"milestone_saved"|"mid_debugging"|"active_work"|"waiting_external","keepFromLastUserTurns":0,"focus":"...","userSteps":"..."}',
+    '{"state":"task_done"|"milestone_saved"|"mid_debugging"|"active_work"|"waiting_external","focus":"...","userSteps":"..."}',
     'Rules:',
     '- task_done: current request/task is complete or answered; safe to compact everything.',
     '- milestone_saved: major step finished and saved (commit/plan/file/PR), further steps remain.',
     '- mid_debugging: active error/test failure investigation whose exact output exists only in this conversation.',
     '- active_work: multi-step edit/investigation currently mid-flight.',
     '- waiting_external: waiting on CI, user verification, or a running background task.',
-    '- keepFromLastUserTurns: 0 if the whole conversation can be compacted cleanly, else 1-3 to keep the newest active user turn(s) verbatim.',
     '- focus: concise handoff (<=300 chars): goal, what is done, next step, key file paths, open decisions.',
     '- userSteps: exact commands or questions given to the user that are still unanswered, or "".',
   ].join('\n')
@@ -410,10 +362,8 @@ export const parseTopicShiftVerdict = (text: string, now: number): TopicShiftVer
 export const parseForkJudgeVerdict = (text: string): ForkJudgeVerdict | null => {
   const obj = extractJsonObject(text)
   if (!obj || typeof obj.state !== 'string' || !validJudgeStates.has(obj.state as ForkJudgeState)) return null
-  const rawKeep = typeof obj.keepFromLastUserTurns === 'number' && Number.isFinite(obj.keepFromLastUserTurns) ? Math.round(obj.keepFromLastUserTurns) : 0
   return {
     state: obj.state as ForkJudgeState,
-    keepFromLastUserTurns: Math.max(0, Math.min(5, rawKeep)),
     focus: typeof obj.focus === 'string' ? obj.focus.trim().slice(0, 1200) : '',
     userSteps: typeof obj.userSteps === 'string' ? obj.userSteps.trim().slice(0, 600) : '',
   }
@@ -435,8 +385,8 @@ export const shouldRunTurnJudge = (
   if (tokens === undefined) return false
   // Explicit mark or deterministic commit already tells us the state: no judge needed.
   if (currentMark !== null || state.commitInTurn) return false
-  // Unresolved failure already known deterministically unless approaching partial-trim range.
-  if (state.recentFailure && tokens < thresholds.partialTriggerTokens) return false
+  // An unresolved failure blocks compaction whatever the judge says.
+  if (state.recentFailure) return false
   // Never run on short sessions below floor.
   if (tokens < thresholds.floorTokens) return false
   // Cooldown: skip re-judging tiny back-and-forth follow-ups (<12k growth within 90s).
@@ -444,55 +394,13 @@ export const shouldRunTurnJudge = (
   return true
 }
 
-/**
- * Updates `DynamicState` with a turn-end judge verdict: records a clean `lastSplit` whenever the
- * judge detects `task_done` or `milestone_saved` (even if context is still below the warm boundary
- * threshold, so a later task can surgically partial-compact the finished task without blind fallback).
- */
-/** Normalized short fingerprint of a message for split-anchor verification across rewrites. */
-export const messageAnchor = (msg: Pick<SessionMessage, 'role' | 'text'> | undefined): string | undefined => {
-  if (!msg) return undefined
-  const norm = `${msg.role}:${(msg.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)}`
-  return norm.length > msg.role.length + 1 ? norm : undefined
-}
-
-export const applyJudgeToState = (
-  state: DynamicState,
-  judge: ForkJudgeVerdict | null,
-  messageCount: number,
-  tokens: number,
-  baseTokens: number,
-  now: number,
-  anchorText?: string,
-): DynamicState => {
+/** Updates `DynamicState` with a turn-end judge verdict: when it ran, and whether the work is mid-debugging. */
+export const applyJudgeToState = (state: DynamicState, judge: ForkJudgeVerdict | null, tokens: number, now: number): DynamicState => {
   if (!judge) return state
   const updated: DynamicState = { ...state, lastJudgeAt: now, lastJudgeTokens: tokens }
-  if (judge.state === 'mid_debugging') {
-    return { ...updated, phase: 'debugging' }
-  }
-  if (judge.state === 'waiting_external') {
-    return { ...updated, phase: 'waiting' }
-  }
-  if (judge.state === 'task_done' || judge.state === 'milestone_saved') {
-    // While a deterministic shell failure remains unresolved, never advance `lastSplit` past the failure
-    // or downgrade `phase` from `debugging` to `boundary`.
-    if (state.recentFailure) {
-      return { ...updated, phase: 'debugging' }
-    }
-    return {
-      ...updated,
-      phase: 'boundary',
-      lastSplit: {
-        messageIndex: Math.max(2, messageCount),
-        tokensAtSplit: Math.max(0, tokens - baseTokens),
-        kind: 'judge',
-        summary: judge.focus.slice(0, maxSummaryChars),
-        at: now,
-        ...(anchorText ? { anchorText } : {}),
-      },
-    }
-  }
-  return updated
+  if (judge.state === 'active_work') return updated
+  // A deterministic shell failure that remains unresolved outranks the judge.
+  return { ...updated, phase: judge.state === 'mid_debugging' || state.recentFailure ? 'debugging' : 'working' }
 }
 
 /**
@@ -512,89 +420,16 @@ export const shouldSynthesizeForkFocus = (
   effectiveMark?.state === 'boundary' &&
   (!hasVerifiedUserSteps || effectiveMark.focus.trim().length < 200)
 
-/**
- * Whether an idle session whose prompt cache is about to expire (`expiresAt - now <= expiringSoonMs`)
- * should pre-compact while the user is away. Compacts before the cache goes cold so:
- * - if a summary is needed, it still reads the warm cache at 0.1x instead of paying a cold write;
- * - when the user returns after expiry, they pay a cold write on ~35k instead of 150k+.
- * Never runs on delegated-agent threads, under a `busy` mark, or during an unresolved failure.
- */
-export const shouldIdlePreCompact = (input: {
-  currentMark: Mark | null
-  state: DynamicState
-  tokens: number | undefined
-  thresholds: EffectiveThresholds
-  isFromAgent: boolean
-  partialCompact: boolean
-}): { compact: boolean; partial: boolean; reason: string; splitMessageIndex?: number; keepLastUserTurns?: number } => {
-  const { currentMark, state, tokens, thresholds, isFromAgent, partialCompact } = input
-  if (isFromAgent || tokens === undefined || tokens < thresholds.coldBoundaryTokens) {
-    return { compact: false, partial: false, reason: 'idle-below-threshold' }
-  }
-  const isProtected =
-    currentMark?.state === 'busy' || state.recentFailure || state.phase === 'debugging' || state.phase === 'waiting'
-  if (isProtected) {
-    // Only trim dead pre-split tokens if we have a safe earlier split; never wipe active work.
-    if (
-      partialCompact &&
-      state.lastSplit &&
-      state.lastSplit.messageIndex >= 2 &&
-      state.lastSplit.tokensAtSplit >= thresholds.minDeadTokens
-    ) {
-      return {
-        compact: true,
-        partial: true,
-        reason: `idle-cache-expiry-partial(${state.lastSplit.kind})`,
-        splitMessageIndex: state.lastSplit.messageIndex,
-      }
-    }
-    return { compact: false, partial: false, reason: 'idle-protected' }
-  }
-  if (state.commitInTurn || currentMark?.state === 'boundary' || state.phase === 'boundary') {
-    return { compact: true, partial: false, reason: 'idle-cache-expiry-boundary' }
-  }
-  if (
-    partialCompact &&
-    state.lastSplit &&
-    state.lastSplit.messageIndex >= 2 &&
-    state.lastSplit.tokensAtSplit >= thresholds.minDeadTokens
-  ) {
-    return {
-      compact: true,
-      partial: true,
-      reason: `idle-cache-expiry-partial(${state.lastSplit.kind})`,
-      splitMessageIndex: state.lastSplit.messageIndex,
-    }
-  }
-  // Even without an explicit split, if context is past partialTriggerTokens and idle until expiry,
-  // partial-compacting older turns while keeping the last user turn verbatim saves the cold cache write.
-  if (partialCompact && tokens >= thresholds.partialTriggerTokens) {
-    return {
-      compact: true,
-      partial: true,
-      reason: 'idle-cache-expiry-keep-latest',
-      keepLastUserTurns: 1,
-    }
-  }
-  return { compact: false, partial: false, reason: 'idle-no-boundary' }
-}
-
 // --- Core dynamic compaction decision ---
 
 export type DynamicDecision = {
-  action: 'none' | 'compact_full' | 'compact_partial'
+  action: 'none' | 'compact'
   reason: string
   /** Effective mark to pass into compaction (manual mark, or synthesized from commit/judge/topicShift). */
   effectiveMark: Mark | null
   /** Next persisted mark after the turn ends. */
   nextMark: Mark | null
   resume: boolean
-  /** For `compact_partial`: message index or trailing user turns to preserve verbatim via `handle`. */
-  splitMessageIndex?: number
-  keepLastUserTurns?: number
-  anchorText?: string
-  /** When true (protected busy/debugging/waiting trim), skip instead of falling through to full compaction if no safe split exists. */
-  skipOnMissingSplit?: boolean
   /** True only when the model or sidecar judge inspected open user steps; otherwise pointer mode summarizes and appends the handoff. */
   hasVerifiedUserSteps?: boolean
 }
@@ -603,22 +438,14 @@ export type DynamicDecision = {
  * Decides what to do at the end of a main turn in `dynamicMode`.
  *
  * Priority order:
- * 1. Aborted turn: never compacts; drops boundary mark, keeps busy mark.
- * 2. Manual `busy` mark: never full-wipes; MAY run surgical partial compaction ONLY if
- *    `partialCompact` is on and a safe earlier split has >= `minDeadTokens` behind it.
- * 3. Active unresolved failure (`recentFailure` or judge `mid_debugging`): protects the failing
- *    step from full wipe! If a safe earlier split exists before the failure with >= `minDeadTokens`
- *    behind it and `tokens >= partialTriggerTokens`, trims the dead prefix via partial compaction.
- * 4. Clean boundary (manual `boundary`, deterministic `commitInTurn`, judge `task_done`/`milestone_saved`,
- *    or `pendingTopicShift` with `unrelated`/`summary_only`):
- *    - Compacts from `coldBoundaryTokens` when cache is cold/expiring, or `warmBoundaryTokens` when warm.
- *    - If a `pendingTopicShift` marked a split before the newest turn, uses `compact_partial` to
- *      drop the finished old topic while keeping the new topic's turn verbatim via `handle`!
- * 5. Active work with an earlier safe split (`lastSplit`) and large dead prefix (`tokens >= partialTriggerTokens`
- *    and `deadTokens >= minDeadTokens`): runs `compact_partial` to shed dead Task A tokens without
- *    interrupting active Task B.
- * 6. Dynamic soft limit (`tokens >= thresholds.softTokens`): compacts (partial if a safe split exists,
- *    else full) unless protected by `busy` or active `recentFailure`.
+ * 1. Aborted turn: never compacts; drops a boundary mark, keeps a busy mark.
+ * 2. Manual `busy` mark: never compacts, unless a newer commit or topic shift made the mark stale.
+ * 3. Unresolved failure (`recentFailure` or judge `mid_debugging`): never compacts.
+ * 4. Manual `boundary` mark: from `coldBoundaryTokens` when the cache is cold or expiring, `warmBoundaryTokens` when warm.
+ * 5. Judge `waiting_external`: never compacts.
+ * 6. Topic shift: `unrelated` from `floorTokens`, `summary_only` from the cutoff in 4.
+ * 7. Commit in this turn, or judge `task_done`/`milestone_saved`: from the cutoff in 4.
+ * 8. Dynamic soft limit (`softTokens`).
  */
 export const dynamicTurnDecision = (input: {
   currentMark: Mark | null
@@ -628,21 +455,13 @@ export const dynamicTurnDecision = (input: {
   thresholds: EffectiveThresholds
   cache: CacheStatus
   judge: ForkJudgeVerdict | null
-  partialCompact: boolean
 }): DynamicDecision => {
-  const { currentMark, state, tokens, isAborted, thresholds, cache, judge, partialCompact } = input
+  const { currentMark, state, tokens, isAborted, thresholds, cache, judge } = input
   const nextMark = currentMark?.state === 'boundary' ? null : currentMark
 
   if (isAborted || tokens === undefined) {
     return { action: 'none', reason: isAborted ? 'aborted' : 'unknown-tokens', effectiveMark: currentMark, nextMark, resume: false }
   }
-
-  const deadBeforeSplit = state.lastSplit ? state.lastSplit.tokensAtSplit : 0
-  const hasRichSplit =
-    partialCompact &&
-    state.lastSplit !== null &&
-    state.lastSplit.messageIndex >= 2 &&
-    deadBeforeSplit >= thresholds.minDeadTokens
 
   const boundaryCutoff = cache.isExpiringSoon ? thresholds.coldBoundaryTokens : thresholds.warmBoundaryTokens
 
@@ -651,7 +470,7 @@ export const dynamicTurnDecision = (input: {
   //    (prevents stale forgotten `busy` marks from driving the session into autoCompactWindow, while an
   //    earlier commit/topic shift can never cancel a `busy` mark set after it).
   const busySetAt = state.busySetAt ?? 0
-  const commitSupersedes = state.commitInTurn && (busySetAt === 0 || (state.lastSplit !== null && state.lastSplit.at > busySetAt))
+  const commitSupersedes = state.commitInTurn && (busySetAt === 0 || (state.commitAt ?? 0) > busySetAt)
   const shiftSupersedes =
     state.pendingTopicShift !== null &&
     (state.pendingTopicShift.relevance === 'unrelated' || state.pendingTopicShift.relevance === 'summary_only') &&
@@ -662,52 +481,13 @@ export const dynamicTurnDecision = (input: {
     state.phase !== 'debugging' &&
     (commitSupersedes || shiftSupersedes)
   if (currentMark?.state === 'busy' && !isStaleBusy) {
-    if (hasRichSplit && tokens >= thresholds.partialTriggerTokens) {
-      return {
-        action: 'compact_partial',
-        reason: `busy-partial-trim(${state.lastSplit!.kind}, dead~${thousands(deadBeforeSplit)})`,
-        effectiveMark: {
-          state: 'boundary',
-          focus: state.lastSplit!.summary || currentMark.focus,
-          ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}),
-          resume: false,
-        },
-        nextMark: currentMark, // keep busy mark!
-        resume: false,
-        splitMessageIndex: state.lastSplit!.messageIndex,
-        keepLastUserTurns: 1,
-        anchorText: state.lastSplit!.anchorText,
-        skipOnMissingSplit: true,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return { action: 'none', reason: 'busy-protected', effectiveMark: currentMark, nextMark: currentMark, resume: false }
   }
 
   // 2. Active debugging / unresolved shell failure: ALWAYS checked before boundary compaction so
-  //    an active debugging stretch is never wiped full-context! Only a protected partial trim of an
-  //    earlier split (with `skipOnMissingSplit: true`) may run.
+  //    an active debugging stretch is never wiped.
   const isDebugging = state.recentFailure || state.phase === 'debugging' || judge?.state === 'mid_debugging'
   if (isDebugging) {
-    if (hasRichSplit && tokens >= thresholds.partialTriggerTokens) {
-      return {
-        action: 'compact_partial',
-        reason: `debugging-partial-trim(${state.lastSplit!.kind}, dead~${thousands(deadBeforeSplit)})`,
-        effectiveMark: {
-          state: 'boundary',
-          focus: judge?.focus || state.lastSplit!.summary || '',
-          ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}),
-          resume: false,
-        },
-        nextMark: null,
-        resume: false,
-        splitMessageIndex: state.lastSplit!.messageIndex,
-        keepLastUserTurns: 1,
-        anchorText: state.lastSplit!.anchorText,
-        skipOnMissingSplit: true,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return { action: 'none', reason: 'debugging-protected', effectiveMark: null, nextMark: null, resume: false }
   }
 
@@ -717,7 +497,7 @@ export const dynamicTurnDecision = (input: {
       // Only allow pointer-only replacement when the model explicitly stated `userSteps` (either open steps or "none").
       const explicitUserSteps = typeof currentMark.userSteps === 'string' && currentMark.userSteps.trim().length > 0
       return {
-        action: 'compact_full',
+        action: 'compact',
         reason: cache.isExpiringSoon ? 'manual-boundary-cold-cache' : 'manual-boundary',
         effectiveMark: currentMark,
         nextMark: null,
@@ -728,59 +508,20 @@ export const dynamicTurnDecision = (input: {
     return { action: 'none', reason: 'boundary-below-threshold', effectiveMark: currentMark, nextMark: null, resume: false }
   }
 
-  // 4. Waiting on external event (CI / user verification): don't disrupt unless huge dead prefix behind split
+  // 4. Waiting on external event (CI / user verification): don't disrupt
   if (judge?.state === 'waiting_external') {
-    if (hasRichSplit && tokens >= thresholds.partialTriggerTokens) {
-      return {
-        action: 'compact_partial',
-        reason: `waiting-partial-trim(${state.lastSplit!.kind})`,
-        effectiveMark: { state: 'boundary', focus: judge.focus, ...(judge.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
-        nextMark: null,
-        resume: false,
-        splitMessageIndex: state.lastSplit!.messageIndex,
-        keepLastUserTurns: 1,
-        anchorText: state.lastSplit!.anchorText,
-        skipOnMissingSplit: true,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return { action: 'none', reason: 'waiting-external', effectiveMark: null, nextMark: null, resume: false }
   }
 
-  // 5. Topic shift detected at the start of this turn: drop the finished old task and keep this turn verbatim!
-  //    Confirmed `unrelated` topic shifts can drop dead earlier context from `floorTokens` (no re-reading
-  //    penalty for an unrelated task), whereas `summary_only` phases wait for `boundaryCutoff`.
+  // 5. Topic shift detected at the start of this turn: the finished old task can go.
+  //    Confirmed `unrelated` topic shifts compact from `floorTokens` (no re-reading penalty for an
+  //    unrelated task), whereas `summary_only` phases wait for `boundaryCutoff`.
   const topicShift = state.pendingTopicShift
   const topicShiftCutoff = topicShift?.relevance === 'unrelated' ? thresholds.floorTokens : boundaryCutoff
   if (topicShift && (topicShift.relevance === 'unrelated' || topicShift.relevance === 'summary_only') && tokens >= topicShiftCutoff) {
-    if (hasRichSplit && state.lastSplit?.kind === 'topic_shift') {
-      return {
-        action: 'compact_partial',
-        reason: `topic-shift-partial(${topicShift.relevance})`,
-        effectiveMark: { state: 'boundary', focus: judge?.focus || state.lastSplit.summary || topicShift.reason, ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
-        nextMark: null,
-        resume: false,
-        splitMessageIndex: state.lastSplit.messageIndex,
-        keepLastUserTurns: 1,
-        anchorText: state.lastSplit.anchorText,
-        hasVerifiedUserSteps: false,
-      }
-    }
-    // Even without an exact recorded index, keep the newest 1 user turn verbatim when partialCompact is on
-    if (partialCompact) {
-      return {
-        action: 'compact_partial',
-        reason: `topic-shift-keep-latest(${topicShift.relevance})`,
-        effectiveMark: { state: 'boundary', focus: judge?.focus || topicShift.reason, ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
-        nextMark: null,
-        resume: false,
-        keepLastUserTurns: 1,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return {
-      action: 'compact_full',
-      reason: `topic-shift-full(${topicShift.relevance})`,
+      action: 'compact',
+      reason: `topic-shift-${topicShift.relevance}`,
       effectiveMark: { state: 'boundary', focus: judge?.focus || topicShift.reason, ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
       nextMark: null,
       resume: false,
@@ -791,11 +532,11 @@ export const dynamicTurnDecision = (input: {
   // 6. Deterministic commit boundary in this turn (even with zero manual `mark`!)
   if (state.commitInTurn && tokens >= boundaryCutoff) {
     return {
-      action: 'compact_full',
+      action: 'compact',
       reason: cache.isExpiringSoon ? 'auto-commit-boundary-cold-cache' : 'auto-commit-boundary',
       effectiveMark: {
         state: 'boundary',
-        focus: judge?.focus || state.lastSplit?.summary || 'Work committed; continue from the latest commit and user request.',
+        focus: judge?.focus || 'Work committed; continue from the latest commit and user request.',
         ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}),
         resume: false,
       },
@@ -813,19 +554,8 @@ export const dynamicTurnDecision = (input: {
       ...(judge.userSteps ? { userSteps: judge.userSteps } : {}),
       resume: false,
     }
-    if (partialCompact && judge.keepFromLastUserTurns > 0) {
-      return {
-        action: 'compact_partial',
-        reason: `judge-${judge.state}-partial(keep=${judge.keepFromLastUserTurns})`,
-        effectiveMark: synthesized,
-        nextMark: null,
-        resume: false,
-        keepLastUserTurns: judge.keepFromLastUserTurns,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return {
-      action: 'compact_full',
+      action: 'compact',
       reason: cache.isExpiringSoon ? `judge-${judge.state}-cold-cache` : `judge-${judge.state}`,
       effectiveMark: synthesized,
       nextMark: null,
@@ -834,53 +564,15 @@ export const dynamicTurnDecision = (input: {
     }
   }
 
-  // 8. Mid-work surgical partial compaction when an earlier clean split left large dead weight,
-  //    or when stale tool outputs dominate (>55% toolResultTokens) at/above partialTriggerTokens.
-  if (hasRichSplit && tokens >= thresholds.partialTriggerTokens) {
-    return {
-      action: 'compact_partial',
-      reason: `dead-weight-partial(${state.lastSplit!.kind}, dead~${thousands(deadBeforeSplit)})`,
-      effectiveMark: { state: 'boundary', focus: judge?.focus || state.lastSplit!.summary || '', ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
-      nextMark: null,
-      resume: false,
-      splitMessageIndex: state.lastSplit!.messageIndex,
-      keepLastUserTurns: 1,
-      anchorText: state.lastSplit!.anchorText,
-      hasVerifiedUserSteps: false,
-    }
-  }
-  if (partialCompact && thresholds.isToolBloat && tokens >= thresholds.partialTriggerTokens && state.turnsSinceCompact >= 2) {
-    return {
-      action: 'compact_partial',
-      reason: 'tool-bloat-keep-latest',
-      effectiveMark: { state: 'boundary', focus: judge?.focus || 'Trimmed stale tool outputs from earlier turns; newest turn kept verbatim.', ...(judge?.userSteps ? { userSteps: judge.userSteps } : {}), resume: false },
-      nextMark: null,
-      resume: false,
-      keepLastUserTurns: 1,
-      hasVerifiedUserSteps: false,
-    }
-  }
-
-  // 9. Dynamic soft limit fallback
+  // 8. Dynamic soft limit fallback
   if (tokens >= thresholds.softTokens) {
     const softMark: Mark | null =
       judge?.focus || judge?.userSteps
         ? { state: 'boundary', focus: judge.focus, ...(judge.userSteps ? { userSteps: judge.userSteps } : {}), resume: false }
         : null
-    if (partialCompact) {
-      return {
-        action: 'compact_partial',
-        reason: 'dynamic-soft-keep-latest',
-        effectiveMark: softMark,
-        nextMark: null,
-        resume: false,
-        keepLastUserTurns: 1,
-        hasVerifiedUserSteps: false,
-      }
-    }
     return {
-      action: 'compact_full',
-      reason: 'dynamic-soft-full',
+      action: 'compact',
+      reason: 'dynamic-soft',
       effectiveMark: softMark,
       nextMark: null,
       resume: false,
@@ -891,158 +583,26 @@ export const dynamicTurnDecision = (input: {
   return { action: 'none', reason: 'below-thresholds', effectiveMark: null, nextMark: null, resume: false }
 }
 
-// --- Surgical partial compaction message splitter ---
-
-/** Whether a message starts a clean user turn (not a tool_result-only row). */
-const isUserTurnStart = (msg: Pick<SessionMessage, 'role' | 'text' | 'toolResults'>): boolean =>
-  msg.role === 'user' && (msg.text ?? '').trim() !== '' && !(msg.toolResults && msg.toolResults.length > 0)
-
-/** True when any tool_use in `oldSlice` has a matching tool_result in `keptSlice`. */
-const hasCrossedToolIds = (oldSlice: readonly SessionMessage[], keptSlice: readonly SessionMessage[]): boolean => {
-  const oldUseIds = new Set<string>()
-  for (const m of oldSlice) {
-    for (const u of m.toolUses ?? []) {
-      const id = (u as { tool_use_id?: unknown }).tool_use_id
-      if (typeof id === 'string' && id !== '') oldUseIds.add(id)
-    }
-  }
-  if (oldUseIds.size === 0) return false
-  for (const m of keptSlice) {
-    for (const r of m.toolResults ?? []) {
-      if (typeof r.tool_use_id === 'string' && oldUseIds.has(r.tool_use_id)) return true
-    }
-  }
-  return false
-}
-
-/**
- * Finds a safe split index in `e.messages` so:
- * - If `anchorText` is provided, verifies the split anchor still exists in `messages` (resolving any shift
- *   or returning null if an external rewrite removed the anchored section);
- * - `messages.slice(0, index)` (compacted prefix) has >= 2 messages and meaningful weight (>=30% chars);
- * - `messages.slice(index)` (kept verbatim tail) starts on a clean user turn, ZERO `tool_use_id`s cross
- *   the cut, and EVERY kept message carries an engine `handle`.
- * Returns null if no safe partial split exists.
- */
-export const safeSplitIndex = (
-  messages: readonly SessionMessage[],
-  target: { splitMessageIndex?: number; keepLastUserTurns?: number; anchorText?: string; skipOnMissingSplit?: boolean },
-): number | null => {
-  if (messages.length < 4) return null
-  const userTurnIndices: number[] = []
-  for (let i = 0; i < messages.length; i++) {
-    if (isUserTurnStart(messages[i]!)) userTurnIndices.push(i)
-  }
-  if (userTurnIndices.length < 2) return null
-
-  let resolvedSplit = target.splitMessageIndex
-  if (target.anchorText && resolvedSplit !== undefined) {
-    const prevAnchor = messageAnchor(messages[resolvedSplit - 1])
-    if (prevAnchor !== target.anchorText) {
-      // Search for the anchor in case messages shifted; if missing, transcript was rewritten.
-      const found = messages.findIndex(m => messageAnchor(m) === target.anchorText)
-      if (found === -1) return null
-      resolvedSplit = found + 1
-    }
-  }
-
-  const weight = (slice: readonly SessionMessage[]) =>
-    slice.reduce((sum, m) => sum + (m.text?.length ?? 0) + (m.toolUses?.reduce((t, u) => t + (u.text?.length ?? 0) + 100, 0) ?? 0), 0)
-
-  const isAcceptableCandidate = (candidate: number): boolean => {
-    if (candidate < 2 || candidate >= messages.length) return false
-    const oldSlice = messages.slice(0, candidate)
-    const kept = messages.slice(candidate)
-    if (!kept.every(m => typeof m.handle === 'string' && m.handle.length > 0)) return false
-    if (hasCrossedToolIds(oldSlice, kept)) return false
-    const oldWeight = weight(oldSlice)
-    const totalWeight = oldWeight + weight(kept)
-    if (totalWeight > 0 && oldWeight / totalWeight < 0.3 && candidate < 6) return false
-    return true
-  }
-
-  // Protected trim (`busy`, `debugging`, `waiting`, `idle-protected`): require a verifiable anchor
-  // AND NEVER advance past the verified end of the finished prefix (`resolvedSplit`), or active
-  // debugging work could be summarized away.
-  if (target.skipOnMissingSplit) {
-    if (!target.anchorText || resolvedSplit === undefined || resolvedSplit < 2 || resolvedSplit >= messages.length) return null
-    for (let i = userTurnIndices.length - 1; i >= 0; i--) {
-      const candidate = userTurnIndices[i]!
-      if (candidate > resolvedSplit) continue
-      if (isAcceptableCandidate(candidate)) return candidate
-    }
-    return null
-  }
-
-  let startPos = -1
-  if (resolvedSplit !== undefined && resolvedSplit >= 2 && resolvedSplit < messages.length) {
-    startPos = userTurnIndices.findIndex(idx => idx >= resolvedSplit!)
-    if (startPos === -1) {
-      // Nearest clean user turn at or before resolvedSplit (never index 0).
-      for (let i = userTurnIndices.length - 1; i >= 0; i--) {
-        if (userTurnIndices[i]! >= 2 && userTurnIndices[i]! <= resolvedSplit!) {
-          startPos = i
-          break
-        }
-      }
-    }
-  }
-  if (startPos === -1 && target.keepLastUserTurns !== undefined && target.keepLastUserTurns > 0) {
-    const keep = Math.min(target.keepLastUserTurns, userTurnIndices.length - 1)
-    startPos = userTurnIndices.length - keep
-  }
-  if (startPos === -1) return null
-
-  // For non-protected cuts, scan forward so a cut crossed by a tool_use/tool_result pair advances to the next clean turn.
-  for (let pos = startPos; pos < userTurnIndices.length; pos++) {
-    const candidate = userTurnIndices[pos]!
-    if (isAcceptableCandidate(candidate)) return candidate
-  }
-
-  return null
-}
-
-/** Label line for a partial compaction message (pointer or summary). */
-export const partialLabel = (tokens: number, droppedCount: number, keptCount: number, reason: string, isPointer: boolean) =>
-  `Compacted earlier work (${droppedCount} messages; kept ${keptCount} recent messages verbatim) by the compact-timing plugin at ${thousands(tokens)} tokens (${reason})${isPointer ? ', in pointer mode' : ''}.`
-
 // --- State sanitization for transcript-bound restore (`lasts: "transcript"`) ---
 
 export const restoredDynamicState = (value: unknown): DynamicState => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return emptyDynamicState
   const raw = value as Record<string, unknown>
-  const phase: WorkPhase =
-    raw.phase === 'idle' || raw.phase === 'working' || raw.phase === 'debugging' || raw.phase === 'waiting' || raw.phase === 'boundary'
-      ? raw.phase
-      : 'idle'
+  // A session from before partial compaction was removed can bring back other phases and more fields; they are dropped.
+  const phase: WorkPhase = raw.phase === 'debugging' ? 'debugging' : 'working'
   const safeNum = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0)
-  const rawSplit = raw.lastSplit && typeof raw.lastSplit === 'object' && !Array.isArray(raw.lastSplit) ? (raw.lastSplit as Record<string, unknown>) : null
-  const splitKind = rawSplit?.kind
-  const lastSplit: SplitPoint | null =
-    rawSplit && (splitKind === 'commit' || splitKind === 'topic_shift' || splitKind === 'judge' || splitKind === 'mark')
-      ? {
-          messageIndex: safeNum(rawSplit.messageIndex),
-          tokensAtSplit: safeNum(rawSplit.tokensAtSplit),
-          kind: splitKind,
-          summary: typeof rawSplit.summary === 'string' ? rawSplit.summary.slice(0, maxSummaryChars) : '',
-          at: safeNum(rawSplit.at),
-          ...(typeof rawSplit.anchorText === 'string' && rawSplit.anchorText.length > 0 ? { anchorText: rawSplit.anchorText.slice(0, 100) } : {}),
-        }
-      : null
   const stretchKeywords = Array.isArray(raw.stretchKeywords)
     ? raw.stretchKeywords.filter((k): k is string => typeof k === 'string' && k.length > 0 && k.length <= 40).slice(-maxKeywords)
     : []
   const restored: DynamicState = {
     phase,
     recentFailure: raw.recentFailure === true,
-    lastSplit,
     stretchKeywords,
     // Pending topic shift and per-turn commit flag belong only to the turn in progress.
     pendingTopicShift: null,
     lastActivityAt: safeNum(raw.lastActivityAt),
     lastJudgeAt: safeNum(raw.lastJudgeAt),
     lastJudgeTokens: safeNum(raw.lastJudgeTokens),
-    turnsSinceCompact: safeNum(raw.turnsSinceCompact),
     commitInTurn: false,
     ...(safeNum(raw.busySetAt) > 0 ? { busySetAt: safeNum(raw.busySetAt) } : {}),
   }
@@ -1059,31 +619,12 @@ export const thresholdsFromUsage = (limits: Limits, usage: SessionUsage | undefi
 
 // --- Shared runtime orchestrators (used by both compact-timing and compact-timing-code-mode) ---
 
-/** Ephemeral specification for one pending partial compaction; cleared after `/compact` finishes. */
-export type PendingPartial = {
-  splitMessageIndex?: number
-  keepLastUserTurns?: number
-  anchorText?: string
-  reason: string
-  tokens: number
-  /** Protected partial (busy/debugging/waiting): skip instead of full-wiping if no safe split exists. */
-  skipOnMissingSplit?: boolean
-  /** True when open user steps were not verified by the model or sidecar judge: summarize + handoff instead of pointer-only. */
-  forceSummary?: boolean
-} | null
-
 export type DynamicCells = {
   dyn: Cell<DynamicState>
-  partial: Cell<PendingPartial>
 }
 
-const idleTimers = new Map<string, Timer>()
-const idleTimerGen = new Map<string, number>()
-const inFlightPartialSpecs = new Map<string, PendingPartial>()
 const consumedCommitKeys = new Map<string, Set<string>>()
-const compactingSessions = new Set<string>()
 const delegatedThreadPrefix = 'thread:delegated-task:'
-let nextTimerGen = 0
 let lastEventOrder = 0
 
 function nextEventOrder(floor = 0): number {
@@ -1412,56 +953,6 @@ async function sessionKey($: EngineInterface): Promise<string> {
   return $.session.id().catch(() => 'default')
 }
 
-function bumpTimerGen(sid: string): number {
-  const next = ++nextTimerGen
-  idleTimerGen.set(sid, next)
-  return next
-}
-
-/** Cancels any armed idle cache-expiry pre-compaction timer for this session and invalidates in-flight callbacks. */
-export async function cancelIdleCacheTimer($: EngineInterface, retire = false): Promise<void> {
-  const id = await sessionKey($)
-  idleTimers.get(id)?.cancel()
-  idleTimers.delete(id)
-  if (retire) idleTimerGen.delete(id)
-  else bumpTimerGen(id)
-}
-
-/**
- * Reads both compaction ownership (`ownCompact`) and `pendingPartial` for `session.compact`.
- * Uses dispatch-scoped in-memory tracking (`inFlightPartialSpecs`) so a state read error on either
- * `ownCompact` or `pendingPartial` never turns a protected partial compaction into a full summary,
- * and signals `mustSkip` when an owned or protected compaction cannot be attributed safely.
- */
-export async function readDynamicCompactContext(
-  $: EngineInterface,
-  cells: Pick<TurnCells, 'ownCompact'>,
-  dynCells: DynamicCells,
-): Promise<{ isOwn: boolean; spec: PendingPartial; mustSkipReason: string | null }> {
-  const sid = await sessionKey($)
-  const hasInFlight = inFlightPartialSpecs.has(sid)
-  const inFlightSpec = inFlightPartialSpecs.get(sid) ?? null
-  const [ownRead, partialRead] = await Promise.all([
-    cells.ownCompact.read().then(
-      value => ({ ok: true as const, value }),
-      () => ({ ok: false as const, value: null }),
-    ),
-    dynCells.partial.read().then(
-      value => ({ ok: true as const, value }),
-      () => ({ ok: false as const, value: null }),
-    ),
-  ])
-  const isOwn = hasInFlight || (ownRead.ok && ownRead.value === 'pending')
-  const spec = partialRead.ok ? partialRead.value : hasInFlight ? inFlightSpec : null
-  if (isOwn && !partialRead.ok && !hasInFlight) {
-    return { isOwn: true, spec: null, mustSkipReason: 'could not read pending partial compaction spec' }
-  }
-  if (!ownRead.ok && !hasInFlight && (!partialRead.ok || partialRead.value?.skipOnMissingSplit)) {
-    return { isOwn: false, spec: null, mustSkipReason: 'could not verify compaction ownership' }
-  }
-  return { isOwn, spec, mustSkipReason: null }
-}
-
 /** Fail-closed check for whether this session/request belongs to another agent (T3 delegated thread or stored `fromAgent`). */
 export async function isAgentOrigin($: EngineInterface, cells: Pick<TurnCells, 'fromAgent'>): Promise<boolean> {
   const envResult = await $.env.get('T3CODE_THREAD_ID').then(
@@ -1615,26 +1106,24 @@ export const dynamicCompactArgs = (current: Mark | null, tokens: number): string
 }
 
 /** Records an explicit `busy` mark timestamp (captured synchronously at the hook boundary) so causal order holds in both directions. */
-export async function onDynamicBusyMarked($: EngineInterface, dynCells: DynamicCells, eventAt?: number): Promise<void> {
+export async function onDynamicBusyMarked(dynCells: DynamicCells, eventAt?: number): Promise<void> {
   const capturedOrder = eventAt ?? nextEventOrder()
   await dynCells.dyn
     .update(prev => {
-      const hasNewerCommit = prev.commitInTurn && (prev.lastSplit?.at ?? 0) > capturedOrder
+      const hasNewerCommit = prev.commitInTurn && (prev.commitAt ?? 0) > capturedOrder
       const hasNewerShift = prev.pendingTopicShift !== null && prev.pendingTopicShift.at > capturedOrder
       return {
         ...prev,
         busySetAt: Math.max(prev.busySetAt ?? 0, capturedOrder),
         commitInTurn: hasNewerCommit ? prev.commitInTurn : false,
         pendingTopicShift: hasNewerShift ? prev.pendingTopicShift : null,
-        phase: hasNewerCommit ? prev.phase : prev.phase === 'boundary' ? 'working' : prev.phase,
       }
     })
     .catch(() => undefined)
 }
 
 /** Resets turn-scoped `phase` when a new turn begins while preserving unresolved debugging protection. */
-export async function onDynamicTurnStart($: EngineInterface, dynCells: DynamicCells): Promise<void> {
-  await cancelIdleCacheTimer($)
+export async function onDynamicTurnStart(dynCells: DynamicCells): Promise<void> {
   await dynCells.dyn
     .update(prev => ({
       ...prev,
@@ -1645,29 +1134,21 @@ export async function onDynamicTurnStart($: EngineInterface, dynCells: DynamicCe
 }
 
 /**
- * Invalidates stale split offsets after ANY completed main-conversation compaction.
- * External manual `/compact` preserves unresolved debugging and waiting protection (`recentFailure`,
- * `phase: 'debugging' | 'waiting'`, `busySetAt`), matching how `logic.ts` keeps a `busy` mark across manual `/compact`.
+ * Starts the state over after ANY completed main-conversation compaction.
+ * External manual `/compact` preserves unresolved debugging protection (`recentFailure`,
+ * `phase: 'debugging'`, `busySetAt`), matching how `logic.ts` keeps a `busy` mark across manual `/compact`.
  */
 export async function onDynamicCompactionSettled(
   dynCells: DynamicCells,
-  opts: { isPartial: boolean; preserveProtection: boolean; now: number },
+  opts: { preserveProtection: boolean; now: number },
 ): Promise<void> {
   await dynCells.dyn
     .update(prev => {
-      if (opts.isPartial) {
-        return { ...prev, lastSplit: null, pendingTopicShift: null, turnsSinceCompact: 0, commitInTurn: false, lastActivityAt: opts.now }
-      }
       if (opts.preserveProtection) {
         return {
           ...emptyDynamicState,
           recentFailure: prev.recentFailure,
-          phase:
-            prev.recentFailure || prev.phase === 'debugging'
-              ? 'debugging'
-              : prev.phase === 'waiting'
-                ? 'waiting'
-                : 'working',
+          phase: prev.recentFailure || prev.phase === 'debugging' ? 'debugging' : 'working',
           ...(prev.busySetAt ? { busySetAt: prev.busySetAt } : {}),
           lastActivityAt: opts.now,
         }
@@ -1778,21 +1259,11 @@ export async function runForkHandoff(
  * never clear an active debugging failure.
  */
 export async function recordShellOutcome(
-  $: EngineInterface,
   dynCells: DynamicCells,
-  outcome: { isConfirmedCommit: boolean; isFailureWithText: boolean; isSuccess: boolean; command?: string; tokens?: number; summary?: string; eventAt?: number },
+  outcome: { isConfirmedCommit: boolean; isFailureWithText: boolean; isSuccess: boolean; command?: string; eventAt?: number },
 ): Promise<void> {
   // Use causal order captured at the hook boundary (or synchronously before any await) so a delayed update never overwrites a newer `busy` mark.
   const eventAt = outcome.eventAt ?? nextEventOrder()
-  let msgCount: number | undefined
-  let anchorText: string | undefined
-  if (outcome.isConfirmedCommit) {
-    const msgs = await $.session.messages().catch(() => [] as SessionMessage[])
-    if (msgs.length > 0) {
-      msgCount = msgs.length
-      anchorText = messageAnchor(msgs[msgs.length - 1])
-    }
-  }
   const canClearFailure = outcome.isSuccess && (outcome.command === undefined || !isReadOnlyShellCommand(outcome.command))
   await dynCells.dyn
     .update(previous => {
@@ -1802,15 +1273,8 @@ export async function recordShellOutcome(
           ...previous,
           commitInTurn: true,
           recentFailure: false,
-          phase: 'boundary',
-          lastSplit: {
-            messageIndex: Math.max(2, msgCount ?? (previous.lastSplit?.messageIndex ?? 2)),
-            tokensAtSplit: Math.max(0, (outcome.tokens ?? 0) - 35_000),
-            kind: 'commit',
-            summary: (outcome.summary ?? 'Committed work').slice(0, maxSummaryChars),
-            at: eventAt,
-            ...(anchorText ? { anchorText } : {}),
-          },
+          phase: 'working',
+          commitAt: eventAt,
           stretchKeywords: [],
         }
       }
@@ -1826,10 +1290,9 @@ export async function recordShellOutcome(
 }
 
 /**
- * Dynamic `prompt.submit` step: resets per-turn flags and stale `boundary` phase, screens incoming
+ * Dynamic `prompt.submit` step: resets per-turn flags, screens incoming
  * user prompts for topic shifts at >= `floorTokens`, optionally confirms via fast Haiku JSON completion,
- * records an anchored `topic_shift` split point ONLY when relevance is `unrelated` or `summary_only`,
- * and returns an optional concise context note.
+ * arms `pendingTopicShift` ONLY when relevance is `unrelated` or `summary_only`, and returns an optional concise context note.
  */
 export async function onDynamicPromptSubmit(
   $: EngineInterface,
@@ -1843,9 +1306,7 @@ export async function onDynamicPromptSubmit(
   if (!config.dynamicMode) return null
   // Use causal order captured at the prompt.submit hook boundary BEFORE any await so a delayed topic verdict never supersedes a newer `busy` mark.
   const eventAt = capturedEventAt ?? nextEventOrder()
-  // Cancel any armed idle pre-compaction timer immediately before prompt scoring runs (prompt.submit precedes turn.start).
-  await cancelIdleCacheTimer($)
-  // Clear per-turn flags and reset stale `boundary`/`waiting` phase while preserving unresolved debugging protection
+  // Clear per-turn flags while preserving unresolved debugging protection
   // (unless a newer `busy` mark already arrived after this prompt entered).
   await dynCells.dyn
     .update(prev => {
@@ -1871,9 +1332,8 @@ export async function onDynamicPromptSubmit(
   if (!candidate.shouldScore) return null
 
   let verdict: TopicShiftVerdict | null = null
-  let messages: SessionMessage[] | null = null
   if (config.sidecarJudge) {
-    messages = await $.session.messages().catch(() => [] as SessionMessage[])
+    const messages = await $.session.messages().catch(() => [] as SessionMessage[])
     const lastSnippet = lastReply(messages).slice(-600)
     verdict = await runHaikuJson(
       $,
@@ -1886,13 +1346,10 @@ export async function onDynamicPromptSubmit(
   if (!verdict && candidate.deterministicShift) {
     verdict = { relevance: 'summary_only', isNewTask: true, reason: candidate.reason, at: eventAt }
   }
-  // Strictly gate split creation on relevance: `full_verbatim` or `recent_verbatim` must NOT mark a dead prefix split.
+  // `full_verbatim` or `recent_verbatim` must NOT arm a compaction.
   if (!verdict || (verdict.relevance !== 'unrelated' && verdict.relevance !== 'summary_only')) {
     return null
   }
-  const currentMessages = messages ?? (await $.session.messages().catch(() => [] as SessionMessage[]))
-  const msgCount = currentMessages.length
-  const anchorText = msgCount >= 2 ? messageAnchor(currentMessages[msgCount - 1]) : undefined
   let applied = false
   await dynCells.dyn
     .update(prev => {
@@ -1902,18 +1359,6 @@ export async function onDynamicPromptSubmit(
       return {
         ...prev,
         pendingTopicShift: { ...verdict!, at: eventAt },
-        ...(msgCount >= 2
-          ? {
-              lastSplit: {
-                messageIndex: msgCount,
-                tokensAtSplit: Math.max(0, (tokens ?? 0) - 35_000),
-                kind: 'topic_shift' as const,
-                summary: `Prior topic ended before new task (${verdict!.reason})`.slice(0, maxSummaryChars),
-                at: eventAt,
-                ...(anchorText ? { anchorText } : {}),
-              },
-            }
-          : {}),
         stretchKeywords: extractStretchKeywords(promptText),
       }
     })
@@ -1923,103 +1368,72 @@ export async function onDynamicPromptSubmit(
   const boundaryCutoff = cache.isExpiringSoon ? thresholds.coldBoundaryTokens : thresholds.warmBoundaryTokens
   const topicShiftCutoff = verdict.relevance === 'unrelated' ? thresholds.floorTokens : boundaryCutoff
   if ((tokens ?? 0) >= topicShiftCutoff) {
-    return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is marked for ${config.partialCompact ? 'surgical partial compaction at turn end (keeping this new task verbatim)' : 'compaction at turn end'}.`
+    return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is marked for compaction at turn end.`
   }
-  return config.partialCompact
-    ? `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Earlier work is recorded as a split point for future partial compaction once context reaches ${thousands(thresholds.partialTriggerTokens)} (or at turn end if this turn reaches ${thousands(topicShiftCutoff)}).`
-    : `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Below the ${thousands(topicShiftCutoff)} compaction threshold, so nothing will compact unless this turn reaches it.`
+  return `compact-timing: detected a topic shift (${verdict.relevance}: ${verdict.reason || 'new task'}) at ${thousands(tokens ?? 0)} tokens. Below the ${thousands(topicShiftCutoff)} compaction threshold, so nothing will compact unless this turn reaches it.`
 }
 
 /** Why a dynamic compaction without listed user steps makes a summary, for the message added after it. */
 const forcedSummary = (reason: string) =>
   reason.startsWith('manual-boundary') ? 'the mark did not list the open user steps' : `the plugin chose this point itself (${reason})`
 
-/** Shared compaction runner used by both turn-end and idle cache-expiry pre-compaction. */
+/** Runs the plugin's own `/compact` for a dynamic decision, then resumes when the mark asked for it. */
 async function executeDynamicCompact(
   $: EngineInterface,
   cells: TurnCells,
-  dynCells: DynamicCells,
   plugin: string,
   opts: {
     effectiveMark: Mark | null
     tokens: number
     usage: SessionUsage
     reason: string
-    partialSpec: PendingPartial
     resume: boolean
-    isIdle?: boolean
-    idleGuard?: () => boolean
-    forceSummary?: boolean
+    forceSummary: boolean
     pointerStep?: PointerStep
   },
-): Promise<boolean> {
-  const sid = await sessionKey($)
-  if (compactingSessions.has(sid)) return false
-  compactingSessions.add(sid)
+): Promise<void> {
+  const isResumeShown = opts.resume && !(await isAgentOrigin($, cells))
+  // A forced summary gets the pointer's parts too: they are added after it.
+  const forced = opts.forceSummary ? forcedSummary(opts.reason) : undefined
+  const isPrepared = opts.pointerStep ? await opts.pointerStep.prepare(opts.effectiveMark, opts.tokens, opts.usage, forced) : false
+  let outcome: OwnCompact = null
   try {
-    if (opts.idleGuard && !opts.idleGuard()) return false
-    const fromAgentNow = await isAgentOrigin($, cells)
-    if (opts.isIdle && fromAgentNow) return false
-    const isResumeShown = opts.resume && !fromAgentNow
-    const kind = opts.partialSpec ? 'partially compacting' : 'compacting'
-    // Prepare pointer parts first (before arming `pending` or toasting) so an idle guard can still abort cleanly.
-    // A forced summary gets them too: they are added after it.
-    const forced = opts.forceSummary ? forcedSummary(opts.reason) : undefined
-    const isPrepared = opts.pointerStep ? await opts.pointerStep.prepare(opts.effectiveMark, opts.tokens, opts.usage, forced) : false
-    let outcome: OwnCompact = null
-    let dispatched = false
-    try {
-      if (opts.idleGuard && !opts.idleGuard()) return false
-      inFlightPartialSpecs.set(sid, opts.partialSpec)
-      // On an idle timer callback, the plugin's own `command.run` hook may be skipped; pre-arm `pending`
-      // only inside this cleanup block and re-verify `idleGuard` right before dispatch.
-      await cells.ownCompact.update((): OwnCompact => (opts.isIdle ? 'pending' : null))
-      await dynCells.partial.update((): PendingPartial => opts.partialSpec)
-      if (opts.idleGuard && !opts.idleGuard()) return false
-      $.ui.toast(`${plugin}: ${kind} at ${thousands(opts.tokens)} tokens (${opts.reason})${isResumeShown ? ', then resuming' : ''}`)
-      dispatched = true
-      await $.command.run({ command: 'compact', args: dynamicCompactArgs(opts.effectiveMark, opts.tokens) })
-    } finally {
-      inFlightPartialSpecs.delete(sid)
-      await cells.ownCompact
-        .update(previous => {
-          outcome = previous
-          return null
-        })
-        .catch(() => undefined)
-      await dynCells.partial.update((): PendingPartial => null).catch(() => undefined)
-      if (opts.pointerStep) await opts.pointerStep.clear().catch(() => undefined)
-    }
-    if (!dispatched) return false
-    const failure = ownCompactFailure(outcome)
-    if (failure !== null) {
-      if (opts.isIdle) $.ui.log(`${plugin}: ${failure}`)
-      else report($, `${plugin}: ${failure}`)
-      return false
-    }
-    const settled = outcome as OwnCompact
-    const isPointer = typeof settled === 'object' && settled?.isPointer === true
-    const summaryWhy = typeof settled === 'object' ? settled?.summaryReason : undefined
-    if (opts.pointerStep && summaryWhy) $.ui.log(`${plugin}: pointer mode made a summary and added the pointer's parts after it, because ${summaryWhy}`)
-    else if (opts.pointerStep && isPrepared && !isPointer) $.ui.log(`${plugin}: pointer mode fell back to a summary for this compaction`)
-    if (!opts.resume) return true
-    if (await isAgentOrigin($, cells)) {
-      $.ui.log(`${plugin}: no resume, since the request came from another agent, which takes the end of the turn as the answer`)
-      return true
-    }
-    let count = 0
-    await cells.resumes.update(previous => (count = previous + 1))
-    if (count > maxResumes) {
-      report($, `${plugin}: stopped after ${maxResumes} automatic resumes in a row; type "continue" to go on`)
-      return true
-    }
-    void $.prompt.submit({ text: resumePrompt(opts.effectiveMark?.focus ?? '', isPointer) }).catch(error =>
-      report($, `${plugin}: resume prompt failed (${error instanceof Error ? error.message : String(error)})`),
-    )
-    return true
+    await cells.ownCompact.update((): OwnCompact => null)
+    $.ui.toast(`${plugin}: compacting at ${thousands(opts.tokens)} tokens (${opts.reason})${isResumeShown ? ', then resuming' : ''}`)
+    await $.command.run({ command: 'compact', args: dynamicCompactArgs(opts.effectiveMark, opts.tokens) })
   } finally {
-    compactingSessions.delete(sid)
+    await cells.ownCompact
+      .update(previous => {
+        outcome = previous
+        return null
+      })
+      .catch(() => undefined)
+    if (opts.pointerStep) await opts.pointerStep.clear().catch(() => undefined)
   }
+  const failure = ownCompactFailure(outcome)
+  if (failure !== null) {
+    report($, `${plugin}: ${failure}`)
+    return
+  }
+  const settled = outcome as OwnCompact
+  const isPointer = typeof settled === 'object' && settled?.isPointer === true
+  const summaryWhy = typeof settled === 'object' ? settled?.summaryReason : undefined
+  if (opts.pointerStep && summaryWhy) $.ui.log(`${plugin}: pointer mode made a summary and added the pointer's parts after it, because ${summaryWhy}`)
+  else if (opts.pointerStep && isPrepared && !isPointer) $.ui.log(`${plugin}: pointer mode fell back to a summary for this compaction`)
+  if (!opts.resume) return
+  if (await isAgentOrigin($, cells)) {
+    $.ui.log(`${plugin}: no resume, since the request came from another agent, which takes the end of the turn as the answer`)
+    return
+  }
+  let count = 0
+  await cells.resumes.update(previous => (count = previous + 1))
+  if (count > maxResumes) {
+    report($, `${plugin}: stopped after ${maxResumes} automatic resumes in a row; type "continue" to go on`)
+    return
+  }
+  void $.prompt.submit({ text: resumePrompt(opts.effectiveMark?.focus ?? '', isPointer) }).catch(error =>
+    report($, `${plugin}: resume prompt failed (${error instanceof Error ? error.message : String(error)})`),
+  )
 }
 
 /**
@@ -2050,8 +1464,7 @@ export async function compactDynamicAtTurnEnd(
       cachedMessages = await $.session.messages().catch(() => [] as SessionMessage[])
       if (cachedMessages.length >= 2) {
         judge = await runHaikuJson($, buildJudgeDigest(cachedMessages), forkJudgeSchema, parseForkJudgeVerdict, 6000)
-        const anchor = messageAnchor(cachedMessages[cachedMessages.length - 1])
-        dyn = applyJudgeToState(dyn, judge, cachedMessages.length, tokens ?? 0, 35_000, now, anchor)
+        dyn = applyJudgeToState(dyn, judge, tokens ?? 0, now)
       }
     }
 
@@ -2063,7 +1476,6 @@ export async function compactDynamicAtTurnEnd(
       thresholds,
       cache,
       judge,
-      partialCompact: config.partialCompact,
     })
 
     // Atomically update persisted mark (respects marks set concurrently).
@@ -2077,7 +1489,6 @@ export async function compactDynamicAtTurnEnd(
           thresholds,
           cache,
           judge,
-          partialCompact: config.partialCompact,
         })
       }
       return decision.nextMark
@@ -2089,10 +1500,9 @@ export async function compactDynamicAtTurnEnd(
     await dynCells.dyn
       .update(prev => ({
         ...prev,
-        ...(judge ? { lastJudgeAt: dyn.lastJudgeAt, lastJudgeTokens: dyn.lastJudgeTokens, phase: dyn.phase, lastSplit: dyn.lastSplit } : {}),
+        ...(judge ? { lastJudgeAt: dyn.lastJudgeAt, lastJudgeTokens: dyn.lastJudgeTokens, phase: dyn.phase } : {}),
         stretchKeywords: mergeKeywords(prev.stretchKeywords, replyKws),
         lastActivityAt: now,
-        turnsSinceCompact: prev.turnsSinceCompact + 1,
         commitInTurn: false,
         pendingTopicShift: null,
       }))
@@ -2112,25 +1522,11 @@ export async function compactDynamicAtTurnEnd(
     // Never allow pointer-only replacement to bypass the summarizer unless open userSteps were verified.
     const forceSummary = pointerStep !== undefined && !hasVerifiedUserSteps
 
-    const partialSpec: PendingPartial =
-      decision.action === 'compact_partial'
-        ? {
-            ...(decision.splitMessageIndex !== undefined ? { splitMessageIndex: decision.splitMessageIndex } : {}),
-            ...(decision.keepLastUserTurns !== undefined ? { keepLastUserTurns: decision.keepLastUserTurns } : {}),
-            ...(decision.anchorText ? { anchorText: decision.anchorText } : {}),
-            ...(decision.skipOnMissingSplit ? { skipOnMissingSplit: true } : {}),
-            ...(forceSummary ? { forceSummary: true } : {}),
-            reason: decision.reason,
-            tokens,
-          }
-        : null
-
-    await executeDynamicCompact($, cells, dynCells, plugin, {
+    await executeDynamicCompact($, cells, plugin, {
       effectiveMark,
       tokens,
       usage,
       reason: decision.reason,
-      partialSpec,
       resume: decision.resume,
       forceSummary,
       pointerStep,
@@ -2138,197 +1534,4 @@ export async function compactDynamicAtTurnEnd(
   } catch (error) {
     report($, `${plugin}: dynamic end of turn failed (${error instanceof Error ? error.message : String(error)})`)
   }
-}
-
-/**
- * Arms a one-shot idle pre-compaction timer (`expiresAt - 120s`) whenever `promptCache` updates.
- * Uses a per-session generation counter so concurrent arms never leak timers and any turn start
- * invalidates in-flight callbacks even after async reads.
- */
-export async function armIdleCacheTimer(
-  $: EngineInterface,
-  cells: TurnCells,
-  dynCells: DynamicCells,
-  plugin: string,
-  limits: Limits,
-  config: DynamicConfig,
-  isInTurn: () => boolean,
-  pointerStep?: PointerStep,
-): Promise<void> {
-  if (!config.dynamicMode) return
-  const sid = await sessionKey($)
-  const myGen = bumpTimerGen(sid)
-  idleTimers.get(sid)?.cancel()
-  idleTimers.delete(sid)
-  const isCurrent = () => !isInTurn() && idleTimerGen.get(sid) === myGen
-
-  const [usage, now] = await Promise.all([readUsageWithBreakdown($), $.clock.now().catch(() => Date.now())])
-  if (!isCurrent()) return
-  const expiresAt = usage?.promptCache?.expiresAt
-  if (!usage?.promptCache?.isWarm || expiresAt === undefined) return
-  // Only on a 1-hour cache: on a 5-minute one the fixed lead would compact after about 3 minutes idle,
-  // while the user may still be reading the reply.
-  if (usage.promptCache.ttl !== '1h') return
-  const leadMs = 120_000
-  const delayMs = expiresAt - leadMs - now
-  if (delayMs <= 5_000) return
-
-  let timer: Timer
-  try {
-    timer = $.clock.after(delayMs, () => {
-      void (async () => {
-        if (idleTimers.get(sid) === timer) idleTimers.delete(sid)
-        if (!isCurrent()) return
-        try {
-          const [freshUsage, freshNow, currentMark, dyn, fromAgentNow] = await Promise.all([
-            readUsageWithBreakdown($),
-            $.clock.now().catch(() => Date.now()),
-            cells.mark.read().catch(() => null),
-            dynCells.dyn.read().catch(() => emptyDynamicState),
-            isAgentOrigin($, cells),
-          ])
-          if (!freshUsage || !isCurrent()) return
-          // Only pre-compact while the cache is still warm AND within the expiring-soon window
-          // (skip if already cold or if another request renewed the cache past our window).
-          const freshCache = readCacheStatus(freshUsage.promptCache, freshNow)
-          if (!freshCache.isWarm || !freshCache.isExpiringSoon || freshUsage.promptCache?.ttl !== '1h') return
-          const thresholds = thresholdsFromUsage(limits, freshUsage)
-          const idle = shouldIdlePreCompact({
-            currentMark,
-            state: dyn,
-            tokens: freshUsage.context.tokens,
-            thresholds,
-            isFromAgent: fromAgentNow,
-            partialCompact: config.partialCompact,
-          })
-          if (!idle.compact || freshUsage.context.tokens === undefined) return
-          const isProtectedIdle =
-            currentMark?.state === 'busy' || dyn.recentFailure || dyn.phase === 'debugging' || dyn.phase === 'waiting'
-          // Idle pre-compaction allows pointer-only ONLY when an explicit boundary mark stated `userSteps`;
-          // otherwise summarize so open user commands are never dropped.
-          const hasExplicitBoundarySteps =
-            currentMark?.state === 'boundary' &&
-            typeof currentMark.userSteps === 'string' &&
-            currentMark.userSteps.trim().length > 0
-          const forceSummary = pointerStep !== undefined && !hasExplicitBoundarySteps
-          const partialSpec: PendingPartial = idle.partial
-            ? {
-                ...(idle.splitMessageIndex !== undefined ? { splitMessageIndex: idle.splitMessageIndex } : {}),
-                ...(idle.keepLastUserTurns !== undefined ? { keepLastUserTurns: idle.keepLastUserTurns } : {}),
-                ...(dyn.lastSplit?.anchorText && idle.splitMessageIndex !== undefined ? { anchorText: dyn.lastSplit.anchorText } : {}),
-                ...(isProtectedIdle ? { skipOnMissingSplit: true } : {}),
-                ...(forceSummary ? { forceSummary: true } : {}),
-                reason: idle.reason,
-                tokens: freshUsage.context.tokens,
-              }
-            : null
-          const effectiveMark: Mark | null =
-            currentMark?.state === 'boundary'
-              ? currentMark
-              : { state: 'boundary', focus: dyn.lastSplit?.summary || `Pre-compacted before prompt cache expiry (${idle.reason}).`, resume: false }
-          await executeDynamicCompact($, cells, dynCells, plugin, {
-            effectiveMark,
-            tokens: freshUsage.context.tokens,
-            usage: freshUsage,
-            reason: idle.reason,
-            partialSpec,
-            resume: false,
-            isIdle: true,
-            idleGuard: isCurrent,
-            forceSummary,
-            pointerStep,
-          })
-        } catch {
-          // Idle pre-compaction is opportunistic; never disturb the user on failure.
-        }
-      })()
-    })
-  } catch {
-    return
-  }
-  if (!isCurrent()) {
-    timer.cancel()
-    return
-  }
-  idleTimers.set(sid, timer)
-}
-
-/**
- * Handles `session.compact` for both plugins when `pendingPartial` is armed (surgical `handle`-preserving
- * partial compaction). When `pendingPartial.skipOnMissingSplit` is true and no safe split exists,
- * vetoes the compaction (`{ skip }`) rather than falling through to a full wipe of protected work.
- */
-export async function applyPartialCompaction(
-  e: SessionCompactInput,
-  next: Parameters<Hook<'session.compact'>>[2],
-  cells: TurnCells,
-  pendingPartial: PendingPartial,
-  opts: {
-    markTool: string
-    isPointerMode: boolean
-    isAdaptive: boolean
-    pointerParts: PointerParts | null
-    committedCallIds: readonly string[]
-  },
-): Promise<SessionCompactResult | null> {
-  if (!pendingPartial || e.agentId !== undefined || e.trigger !== 'manual') return null
-  const split = safeSplitIndex(e.messages, pendingPartial)
-  if (split === null) {
-    if (pendingPartial.skipOnMissingSplit) {
-      const skipped: SessionCompactResult = { skip: 'protected step has no safe partial split' }
-      await settleCompaction(e, skipped, cells, {})
-      return skipped
-    }
-    return null
-  }
-
-  const oldSlice = e.messages.slice(0, split)
-  const keptSlice = e.messages.slice(split)
-  const allowPointerOnly = opts.isPointerMode && opts.pointerParts !== null && !pendingPartial.forceSummary
-  const label = partialLabel(pendingPartial.tokens, oldSlice.length, keptSlice.length, pendingPartial.reason, allowPointerOnly)
-
-  let pointed: SessionCompactResult | null = null
-  let handoff: { reason: string; text: string } | null = null
-
-  if (opts.isPointerMode && opts.pointerParts) {
-    const reason = pendingPartial.forceSummary
-      ? (opts.pointerParts.forced ?? 'the open user steps were not listed')
-      : opts.isAdaptive
-        ? summaryReason(opts.pointerParts.focus, oldSlice, opts.markTool)
-        : null
-    if (reason === null) {
-      const fullPtr = pointerText(opts.pointerParts, lastReply(oldSlice), workPart(oldSlice, opts.markTool, opts.committedCallIds))
-      const body = fullPtr.includes('\n\n') ? fullPtr.slice(fullPtr.indexOf('\n\n')) : `\n\n${fullPtr}`
-      pointed = {
-        messages: [{ role: 'user', text: `${label}${body}`, toolUses: [] }, ...keptSlice],
-      }
-    } else {
-      handoff = { reason, text: handoffText(opts.pointerParts, reason) }
-    }
-  }
-
-  const summarized = pointed ?? (await next(await markInstructions({ ...e, messages: oldSlice }, cells.mark, opts.markTool)))
-  if (summarized.skip !== undefined) {
-    await settleCompaction(e, summarized, cells, {})
-    return summarized
-  }
-
-  let result: SessionCompactResult
-  let pointerOutcome: PointerOutcome = pointed !== null ? { isPointer: true } : {}
-  if (pointed !== null) {
-    result = pointed
-  } else {
-    const [summary, ...engineKept] = summarized.messages
-    // Drop any engine `handle` on the summary message so our prepended partial-compaction label takes effect,
-    // and omit stale `tokensAfter` (which counted only the prefix summary without `keptSlice`).
-    const summaryMsg = summary
-      ? { role: summary.role, text: `${label}\n\n${summary.text}`, toolUses: summary.toolUses }
-      : { role: 'user' as const, text: label, toolUses: [] }
-    const middle = handoff !== null ? [{ role: 'user' as const, text: handoff.text, toolUses: [] }] : []
-    const { tokensAfter: _omitAfter, ...restSummarized } = summarized
-    result = { ...restSummarized, messages: [summaryMsg, ...middle, ...engineKept, ...keptSlice] }
-    if (handoff !== null) pointerOutcome = { summaryReason: handoff.reason }
-  }
-  await settleCompaction(e, result, cells, pointerOutcome)
-  return result
 }

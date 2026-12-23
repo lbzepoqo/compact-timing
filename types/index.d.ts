@@ -17,20 +17,17 @@ declare module 'claude-code' {
       commitCalls: string[]
       // Dynamic mode: kept with the conversation (`lasts: "transcript"`).
       dynamicState: {
-        phase: 'idle' | 'working' | 'debugging' | 'waiting' | 'boundary'
+        phase: 'working' | 'debugging'
         recentFailure: boolean
-        lastSplit: { messageIndex: number; tokensAtSplit: number; kind: 'commit' | 'topic_shift' | 'judge' | 'mark'; summary: string; at: number; anchorText?: string } | null
         stretchKeywords: string[]
         pendingTopicShift: { relevance: 'unrelated' | 'summary_only' | 'recent_verbatim' | 'full_verbatim'; isNewTask: boolean; reason: string; at: number } | null
         lastActivityAt: number
         lastJudgeAt: number
         lastJudgeTokens: number
-        turnsSinceCompact: number
         commitInTurn: boolean
+        commitAt?: number
         busySetAt?: number
       }
-      // Dynamic mode: pending partial compaction specification for one `/compact` run.
-      pendingPartial: { splitMessageIndex?: number; keepLastUserTurns?: number; anchorText?: string; reason: string; tokens: number; skipOnMissingSplit?: boolean; forceSummary?: boolean } | null
     }
   }
 }

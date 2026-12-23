@@ -674,7 +674,7 @@ test("the row that carries the kept values passes the append hook unchanged", as
   expect(stored.message).toEqual(message)
 })
 
-test('dynamic mode in Code Mode: tracks shell failures and commits via session.append and keeps active work verbatim on partial compaction', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
+test('dynamic mode in Code Mode: tracks shell failures and commits via session.append and never compacts under an unresolved failure', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
   const seen = { installed: [] as { role: string; text: string; handle?: string }[][] }
   const task1Messages = [
     { role: 'user' as const, text: 'Task 1: refactor parser ' + 'a'.repeat(500), toolUses: [], handle: 'h0' },
@@ -694,7 +694,7 @@ test('dynamic mode in Code Mode: tracks shell failures and commits via session.a
   on('session.usage', () => ({
     value: {
       startedAt: Date.now(),
-      context: { tokens: 250_000, window: 1_000_000, percent: 25, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
+      context: { tokens: 310_000, window: 1_000_000, percent: 31, breakdown: { autoCompactThreshold: 400_000, rawMaxTokens: 400_000 } },
       rateLimits: [],
     },
   }) as never)
@@ -721,7 +721,7 @@ test('dynamic mode in Code Mode: tracks shell failures and commits via session.a
   on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: `SUMMARY(${e.messages.length})`, toolUses: [] }] }) as never)
   if (!(await isCodeModeLoaded($))) return
 
-  // Commit in Task 1 records a clean split point at index 2, then Task 2 begins with a failing test.
+  // Commit in Task 1 is recorded, then Task 2 begins with a failing test.
   await callRow($, [{ id: 'cm_c1', name: 'Bash', input: { command: 'git commit -m "Task 1"' } }])
   await resultRow($, 'cm_c1', '[main abc1234] Task 1\n 1 file changed')
   currentMessages = messages
@@ -733,10 +733,13 @@ test('dynamic mode in Code Mode: tracks shell failures and commits via session.a
     message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: 'cm_f1', content: 'Exit code 1\nAssertionError: boom', is_error: true }] },
   } as never)
   await endTurn($)
-  // At 250k with a rich earlier commit split and an active failure, Code Mode partial-trims Task 1 and keeps Task 2 verbatim!
-  expect(seen.installed).toHaveLength(1)
-  expect(seen.installed[0]?.[0]?.text).toContain('Compacted earlier work (2 messages; kept 2 recent messages verbatim)')
-  expect(seen.installed[0]?.slice(1).map(m => m.handle)).toEqual(['h2', 'h3'])
+  // At 310k an active failure still holds the compaction back, whatever was finished before it.
+  expect(seen.installed).toHaveLength(0)
+  // Once the command passes, the soft limit compacts the whole conversation.
+  await callRow($, [{ id: 'cm_p1', name: 'Bash', input: { command: 'bun test' } }])
+  await resultRow($, 'cm_p1', 'ok')
+  await endTurn($)
+  expect(seen.installed.map(m => m.map(x => x.text))).toEqual([['SUMMARY(4)']])
 })
 
 test('dynamic mode in Code Mode: quiet REPL commit under busy reads HEAD reflog and records confirmed commit boundary', { options: { dynamicMode: true, sidecarJudge: false } }, async ($, on) => {
